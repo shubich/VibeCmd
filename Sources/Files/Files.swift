@@ -1,6 +1,6 @@
 import Foundation
 
-public struct Entry: Identifiable, Hashable, Sendable {
+public struct Entry: Identifiable, Hashable, Sendable, Codable {
     public let id: URL
     public let folder: Bool
     public let size: Int?

@@ -9,6 +9,7 @@ struct Properties: View {
     @State private var media: MediaInfo?
     @State private var readingMedia = false
     @State private var failure: String?
+    @State private var fieldsHeight: CGFloat = 190
 
     private struct Details: Sendable {
         let localizedTypeDescription: String?
@@ -21,14 +22,19 @@ struct Properties: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("Свойства", systemImage: "info.circle").font(.title2.bold())
-            Text(entry.name).font(.headline).textSelection(.enabled)
+            Text(entry.name).font(.headline).textSelection(.enabled).lineLimit(3)
             Divider()
             ScrollView {
                 fields.frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { geometry in
+                        ceil(geometry.size.height)
+                    } action: { height in
+                        if height > 0 { fieldsHeight = height }
+                    }
             }
             .scrollBounceBehavior(.basedOnSize)
-            .frame(minHeight: 360, idealHeight: 420, maxHeight: 440)
+            .frame(height: min(fieldsHeight, 440))
             if let failure { Text(failure).foregroundStyle(.red) }
             else if details == nil || readingMedia { ProgressView().controlSize(.small) }
             HStack {
@@ -36,7 +42,8 @@ struct Properties: View {
                 Button("Закрыть") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24).frame(width: 500)
+        .padding(24).frame(width: 500).fixedSize(horizontal: false, vertical: true)
+        .onExitCommand { dismiss() }
         .task(id: entry.id) {
             let url = entry.id
             do {

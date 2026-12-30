@@ -23,6 +23,11 @@ struct VibeCmd: App {
                 }
             }
         }
+
+        WindowGroup("Свойства", id: "properties", for: Entry.self) { $entry in
+            if let entry { Properties(entry: entry) }
+        }
+        .windowResizability(.contentSize)
     }
 }
 
@@ -56,7 +61,7 @@ struct Commander: View {
     @State private var prompt: Command?
     @State private var input = ""
     @State private var preview: URL?
-    @State private var inspected: Entry?
+    @Environment(\.openWindow) private var openWindow
     @State private var failure: String?
     @State private var busy = false
     @FocusState private var focus: Bool?
@@ -91,7 +96,9 @@ struct Commander: View {
         .toolbar {
             ToolbarItemGroup {
                 Button("Обновить", systemImage: "arrow.clockwise") { refresh() }.keyboardShortcut("r")
-                Button("Свойства", systemImage: "info.circle") { inspected = active.selected.first }
+                Button("Свойства", systemImage: "info.circle") {
+                    if let entry = active.selected.first { openWindow(id: "properties", value: entry) }
+                }
                     .keyboardShortcut("i").disabled(active.readOnly || active.selection.count != 1)
                 Button(Command.archive.rawValue, systemImage: Command.archive.icon) { perform(.archive) }
                     .keyboardShortcut("k", modifiers: [.command, .shift]).disabled(!available(.archive))
@@ -105,9 +112,6 @@ struct Commander: View {
         .disabled(busy)
         .overlay { if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
         .quickLookPreview($preview)
-        .sheet(item: $inspected, onDismiss: { focus = rightActive }) { entry in
-            Properties(entry: entry)
-        }
         .sheet(item: $prompt, onDismiss: { focus = rightActive }) { action in
             if action == .archive {
                 ArchiveDialog(sources: active.selected.map(\.id), directory: active.location) { job in
@@ -138,7 +142,7 @@ struct Commander: View {
                         model.load(entry.id, archive: entry.id)
                     }
                     else if !NSWorkspace.shared.open(entry.id) { failure = "Не удалось открыть \(entry.name)" }
-                }, properties: { inspected = $0 }, perform: perform)
+                }, properties: { openWindow(id: "properties", value: $0) }, perform: perform)
             .frame(minWidth: 415, maxWidth: .infinity)
     }
 
