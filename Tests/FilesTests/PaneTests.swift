@@ -35,6 +35,12 @@ final class PaneTests: XCTestCase {
         }
         pane.load(root)
         try await waitForLoad()
+        let file = try XCTUnwrap(pane.visible.first { $0.name == "test.zip" })
+        pane.selectContext(file.id)
+        XCTAssertEqual(pane.selectedArchive, file.id)
+        let directory = try XCTUnwrap(pane.visible.first(where: \.folder))
+        pane.select(directory.id, toggling: true)
+        XCTAssertNil(pane.selectedArchive)
         pane.load(zip, archive: zip)
         try await waitForLoad()
         XCTAssertTrue(pane.readOnly)

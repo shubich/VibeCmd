@@ -163,7 +163,8 @@ struct Browser: View {
         menu.addItem(FileMenuItem("Свойства") { properties(entry) })
         menu.addItem(FileMenuItem("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) })
         menu.addItem(.separator())
-        for action in [Command.rename, .preview, .copy, .move, .archive, .trash] {
+        let archiveAction: Command = model.selectedArchive == nil ? .archive : .extract
+        for action in [Command.rename, .preview, .copy, .move, archiveAction, .trash] {
             let item = FileMenuItem(action.rawValue) {
                 if action == .rename || action == .preview { model.select(entry.id) }
                 perform(action)

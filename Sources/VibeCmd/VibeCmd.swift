@@ -42,6 +42,7 @@ enum Command: String, CaseIterable, Identifiable {
     case copy = "Копировать", move = "Переместить", create = "Новая папка", trash = "В Корзину"
     case server = "Подключиться к серверу", path = "Перейти к папке"
     case archive = "Сжать…"
+    case extract = "Распаковать…"
     var id: Self { self }
     var icon: String {
         switch self {
@@ -55,6 +56,7 @@ enum Command: String, CaseIterable, Identifiable {
         case .server: "network"
         case .path: "folder"
         case .archive: "archivebox"
+        case .extract: "shippingbox"
         }
     }
 }
@@ -119,7 +121,12 @@ struct Commander: View {
         .overlay { if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
         .quickLookPreview($preview)
         .sheet(item: $prompt, onDismiss: { focus = rightActive }) { action in
-            if action == .archive {
+            if action == .extract, let source = active.selectedArchive {
+                ExtractionDialog(source: source) { target, password in
+                    prompt = nil
+                    execute { try ArchiveExtraction.extract(source, to: target, password: password) }
+                }
+            } else if action == .archive {
                 ArchiveDialog(sources: active.selected.map(\.id), directory: active.location) { job in
                     prompt = nil
                     execute { try job.run() }
@@ -161,6 +168,7 @@ struct Commander: View {
         case .edit: active.selection.count == 1 && active.selected.first?.folder == false
         case .copy, .move: !other.readOnly && !active.selection.isEmpty && active.location != other.location
         case .trash, .archive: !active.selection.isEmpty
+        case .extract: active.selectedArchive != nil
         default: true
         }
     }
@@ -169,8 +177,7 @@ struct Commander: View {
         guard !busy, available(action) else { NSSound.beep(); return }
         switch action {
         case .preview:
-            if let url = active.selection.first, ArchiveFormat(rawValue: url.pathExtension.lowercased()) != nil,
-               active.selected.first?.folder == false {
+            if let url = active.selectedArchive {
                 active.load(url, archive: url)
             } else {
                 preview = active.selection.first
@@ -237,7 +244,7 @@ struct Commander: View {
                 return
             }
             return
-        case .preview, .edit, .archive: return
+        case .preview, .edit, .archive, .extract: return
         }
         let urls = active.selected.map(\.id)
         execute { try operation.run(urls) }

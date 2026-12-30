@@ -90,6 +90,12 @@ final class Pane {
 
     func entry(for id: URL) -> Entry? { byURL[id] }
 
+    var selectedArchive: URL? {
+        guard !readOnly, selection.count == 1, let item = selected.first, !item.folder,
+              ArchiveFormat(rawValue: item.id.pathExtension.lowercased()) != nil else { return nil }
+        return item.id
+    }
+
     func replaceSelection(_ ids: Set<URL>) {
         guard selection != ids || ids.isEmpty else { return }
         selection = ids

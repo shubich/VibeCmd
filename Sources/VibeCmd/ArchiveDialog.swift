@@ -23,8 +23,7 @@ struct ArchiveDialog: View {
                 Text("Выбрано объектов: \(sources.count)").foregroundStyle(.secondary)
                 HStack {
                     TextField("Путь к архиву", text: $path)
-                    Button("Выбрать папку", systemImage: "folder") { chooseFolder() }
-                        .labelStyle(.iconOnly).help("Выбрать папку")
+                    FolderButton(path: $path, destination: destination)
                     Picker("Формат", selection: $format) {
                         ForEach(ArchiveFormat.allCases, id: \.self) { type in
                             Text(type.rawValue.uppercased()).tag(type)
@@ -95,6 +94,16 @@ struct ArchiveDialog: View {
                       isDirectory: false, relativeTo: directory).standardizedFileURL
         return url.pathExtension.lowercased() == format.rawValue ? url : url.appendingPathExtension(format.rawValue)
     }
+}
+
+private struct FolderButton: View {
+    @Binding var path: String
+    let destination: URL
+
+    var body: some View {
+        Button("Выбрать папку", systemImage: "folder") { chooseFolder() }
+            .labelStyle(.iconOnly).help("Выбрать родительскую папку")
+    }
 
     private func chooseFolder() {
         let panel = NSOpenPanel()
@@ -105,5 +114,46 @@ struct ArchiveDialog: View {
         if panel.runModal() == .OK, let folder = panel.url {
             path = folder.appendingPathComponent(destination.lastPathComponent, isDirectory: false).path
         }
+
+    }
+}
+
+struct ExtractionDialog: View {
+    let source: URL
+    let extract: (URL, String?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var path = ""
+    @State private var password = ""
+
+    private var destination: URL {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true,
+            relativeTo: source.deletingLastPathComponent()).standardizedFileURL
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Распаковать архив", systemImage: "shippingbox").font(.title2.bold())
+            Text(source.lastPathComponent).lineLimit(2).truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Новая папка")
+                HStack {
+                    TextField("Путь к новой папке", text: $path)
+                    FolderButton(path: $path, destination: destination)
+                }
+                Text("Существующие папки не перезаписываются.").font(.caption).foregroundStyle(.secondary)
+            }
+            if source.pathExtension.lowercased() != "tar" {
+                SecureField("Пароль, если архив защищён", text: $password)
+            }
+            HStack {
+                Spacer()
+                Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Распаковать") { extract(destination, password.isEmpty ? nil : password) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24).frame(width: 520)
+        .onAppear { path = source.deletingPathExtension().path }
     }
 }
