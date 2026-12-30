@@ -13,6 +13,7 @@ struct Browser: View {
     let open: (Entry) -> Void
     let properties: (Entry) -> Void
     let perform: (Command) -> Void
+    let showDeviceMedia: () -> Void
     @State private var volumes: [URL] = []
     private var appearance = FileAppearance()
     private var iconSize: CGFloat { model.grid ? appearance.thumbnailSize : appearance.listHeight - 8 }
@@ -109,6 +110,8 @@ struct Browser: View {
                     Button(url.path == "/" ? "Macintosh HD" : url.lastPathComponent) { model.load(url) }
                 }
                 Button("Все тома") { model.load(URL(fileURLWithPath: "/Volumes")) }
+                Divider()
+                Button("Фото с iPhone / iPad…", systemImage: "iphone", action: showDeviceMedia)
             } label: { Image(systemName: "externaldrive") }
                 .menuStyle(.borderlessButton).fixedSize().help("Папки и диски")
             Button("Назад", systemImage: "chevron.left") { model.navigate(.previous) }

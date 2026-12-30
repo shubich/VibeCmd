@@ -4,9 +4,12 @@ import Files
 
 @main
 struct VibeCmd: App {
+    @State private var deviceCatalog = DeviceCatalog()
+    @State private var deviceDestination: URL?
+
     var body: some Scene {
         Window("VibeCmd", id: "main") {
-            Commander()
+            Commander(deviceCatalog: deviceCatalog, deviceDestination: $deviceDestination)
                 .frame(minWidth: 860, minHeight: 470)
         }
         .defaultSize(width: 1150, height: 700)
@@ -27,6 +30,11 @@ struct VibeCmd: App {
 
         WindowGroup("Свойства", id: "properties", for: Entry.self) { $entry in
             if let entry { Properties(entry: entry) }
+        }
+        .windowResizability(.contentSize)
+
+        Window("Фото и видео с устройства", id: "device-media") {
+            DeviceMediaView(destination: deviceDestination, catalog: deviceCatalog)
         }
         .windowResizability(.contentSize)
 
@@ -63,6 +71,8 @@ enum Command: String, CaseIterable, Identifiable {
 
 @MainActor
 struct Commander: View {
+    let deviceCatalog: DeviceCatalog
+    @Binding var deviceDestination: URL?
     @State private var left = Pane("left", grid: false)
     @State private var right = Pane("right", grid: true)
     @State private var rightActive = false
@@ -139,6 +149,12 @@ struct Commander: View {
             get: { failure != nil }, set: { if !$0 { failure = nil } }
         )) { Button("Закрыть") {} } message: { Text(failure ?? "") }
         .onAppear { refresh(); focus = false }
+        .onChange(of: deviceCatalog.copyDestination) { previous, current in
+            guard let previous, current == nil else { return }
+            for pane in [left, right] where !pane.readOnly && pane.location.standardizedFileURL.path == previous.standardizedFileURL.path {
+                pane.load()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !busy && prompt == nil { refresh() }
         }
@@ -155,7 +171,12 @@ struct Commander: View {
                         model.load(entry.id, archive: entry.id)
                     }
                     else if !NSWorkspace.shared.open(entry.id) { failure = "Не удалось открыть \(entry.name)" }
-                }, properties: { openWindow(id: "properties", value: $0) }, perform: perform)
+                }, properties: { openWindow(id: "properties", value: $0) }, perform: perform,
+                showDeviceMedia: {
+                    rightActive = rightSide
+                    deviceDestination = other.readOnly ? nil : other.location
+                    openWindow(id: "device-media")
+                })
             .frame(minWidth: 415, maxWidth: .infinity)
     }
 
