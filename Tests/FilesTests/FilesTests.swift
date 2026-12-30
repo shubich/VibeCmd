@@ -30,6 +30,56 @@ final class FilesTests: XCTestCase {
         XCTAssertFalse(size.incomplete)
     }
 
+    func testArchiveRoundTrip() throws {
+        let folder = root.appendingPathComponent("Папка")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let content = Data(repeating: 42, count: 150_000)
+        try content.write(to: folder.appendingPathComponent(".hidden"))
+        let second = root.appendingPathComponent("two words")
+        try Data([1, 2]).write(to: second)
+        for format in [ArchiveFormat.zip, .sevenZip, .tar] {
+            let target = root.appendingPathComponent("test.\(format.rawValue)")
+            let job = ArchiveJob(sources: [folder, second], target: target, format: format, level: .normal, password: nil)
+            try job.run()
+            XCTAssertThrowsError(try job.run())
+            let extracted = root.appendingPathComponent("out-\(format.rawValue)")
+            try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false)
+            XCTAssertEqual(try extract(target, to: extracted), 0)
+            XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("Папка/.hidden")), content)
+            XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("two words")), Data([1, 2]))
+        }
+    }
+
+    func testPasswordZIPAndRecursiveDestination() throws {
+        let source = root.appendingPathComponent("photo.jpg")
+        let content = Data([4, 2, 1])
+        try content.write(to: source)
+        let zip = root.appendingPathComponent("protected.zip")
+        XCTAssertThrowsError(try ArchiveJob(sources: [root], target: zip, format: .zip, level: .fast, password: nil).run())
+        try ArchiveJob(sources: [source], target: zip, format: .zip, level: .store, password: "test-only").run()
+        for password in ["incorrect", "test-only"] {
+            let destination = root.appendingPathComponent(password)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            let status = try extract(zip, to: destination, password: password)
+            if password == "incorrect" { XCTAssertNotEqual(status, 0) }
+            else {
+                XCTAssertEqual(status, 0)
+                XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("photo.jpg")), content)
+            }
+        }
+    }
+
+    private func extract(_ archive: URL, to directory: URL, password: String? = nil) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        process.arguments = (password.map { ["--passphrase", $0] } ?? []) + ["-xf", archive.path, "-C", directory.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
     func testPortraitPhotoMetadata() async throws {
         let url = root.appendingPathComponent("portrait.jpg")
         let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 16, bitsPerComponent: 8,

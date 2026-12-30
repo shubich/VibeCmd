@@ -1,0 +1,161 @@
+import CArchive
+import Foundation
+
+public enum ArchiveFormat: String, CaseIterable, Sendable {
+    case zip, rar, sevenZip = "7z", tar
+
+    public static var rarExecutable: URL? {
+        ["/opt/homebrew/bin/rar", "/usr/local/bin/rar"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+    }
+}
+
+public enum Compression: Int, CaseIterable, Sendable {
+    case store = 0, fast = 1, normal = 5, high = 7, maximum = 9
+}
+
+private struct ArchiveError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+public struct ArchiveJob: Sendable {
+    let sources: [URL]
+    let target: URL
+    let format: ArchiveFormat
+    let level: Compression
+    let password: String?
+
+    public init(sources: [URL], target: URL, format: ArchiveFormat, level: Compression, password: String?) {
+        self.sources = sources
+        self.target = target
+        self.format = format
+        self.level = level
+        self.password = password
+    }
+
+    public func run() throws {
+        let fm = FileManager.default
+        let directory = target.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard let parent = sources.first?.deletingLastPathComponent(),
+              sources.allSatisfy({ $0.deletingLastPathComponent() == parent }),
+              target.pathExtension.lowercased() == format.rawValue else {
+            throw ArchiveError("Проверьте выбранные файлы и путь к архиву.")
+        }
+        if let password, format != .zip || password.isEmpty || password.contains("\0") {
+            throw ArchiveError("Для защиты паролем выберите ZIP и введите непустой пароль.")
+        }
+        if fm.fileExists(atPath: target.path) { throw CocoaError(.fileWriteFileExists) }
+        for source in sources {
+            guard try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { continue }
+            var relation = FileManager.URLRelationship.other
+            try fm.getRelationship(&relation, ofDirectoryAt: source.resolvingSymlinksInPath(), toItemAt: directory)
+            guard relation == .other else { throw ArchiveError("Нельзя сохранить архив внутри архивируемой папки.") }
+        }
+
+        let staging = directory.appendingPathComponent(".VibeCmd-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer {
+            do { try fm.removeItem(at: staging) }
+            catch { NSLog("VibeCmd: не удалось удалить временную папку: %@", error.localizedDescription) }
+        }
+        let output = staging.appendingPathComponent("archive.\(format.rawValue)")
+        if format == .rar {
+            try writeRAR(output, parent: parent)
+        } else {
+            try writeArchive(output)
+        }
+        guard renamex_np(output.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    private func writeRAR(_ output: URL, parent: URL) throws {
+        guard let executable = ArchiveFormat.rarExecutable else {
+            throw ArchiveError("Для создания RAR установите утилиту rar в /usr/local/bin или /opt/homebrew/bin.")
+        }
+        let process = Process()
+        process.executableURL = executable
+        process.currentDirectoryURL = parent
+        let strength: [Compression: Int] = [.store: 0, .fast: 1, .normal: 3, .high: 4, .maximum: 5]
+        process.arguments = ["a", "-cfg-", "-ol", "-m\(strength[level]!)", "--", output.path]
+            + sources.map { "./" + $0.lastPathComponent }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        process.standardError = errors
+        try process.run()
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw ArchiveError("RAR: ошибка \(process.terminationStatus). \(message)")
+        }
+    }
+
+    private func check(_ status: Int32, _ handle: OpaquePointer) throws {
+        guard status == 0 else {
+            throw ArchiveError(archive_error_string(handle).map { String(cString: $0) } ?? "Ошибка архивации (\(status)).")
+        }
+    }
+
+    private func writeArchive(_ output: URL) throws {
+        guard let writer = archive_write_new() else { throw ArchiveError("Не удалось создать архив.") }
+        defer { archive_write_free(writer) }
+        switch format {
+        case .tar: try check(archive_write_set_format_pax_restricted(writer), writer)
+        case .sevenZip: try check(archive_write_set_format_7zip(writer), writer)
+        case .zip: try check(archive_write_set_format_zip(writer), writer)
+        case .rar: throw ArchiveError("RAR требует внешней утилиты.")
+        }
+        if format != .tar {
+            let option = level == .store ? "compression=store" : "compression-level=\(level.rawValue)"
+            try check(archive_write_set_options(writer, option), writer)
+        }
+        if let password {
+            try check(archive_write_set_options(writer, "zip:encryption=aes256"), writer)
+            try check(archive_write_set_passphrase(writer, password), writer)
+        }
+        try check(archive_write_open_filename(writer, output.path), writer)
+        var buffer = [UInt8](repeating: 0, count: 128 * 1024)
+        for source in sources {
+            try append(source, to: writer, buffer: &buffer)
+        }
+        try check(archive_write_close(writer), writer)
+    }
+
+    private func append(_ source: URL, to writer: OpaquePointer, buffer: inout [UInt8]) throws {
+        guard let reader = archive_read_disk_new() else { throw ArchiveError("Не удалось открыть файл.") }
+        defer { archive_read_free(reader) }
+        try check(archive_read_disk_set_symlink_physical(reader), reader)
+        try check(archive_read_disk_open(reader, source.path), reader)
+        while true {
+            var entry: OpaquePointer?
+            let status = archive_read_next_header(reader, &entry)
+            if status == 1 { break } // ARCHIVE_EOF
+            try check(status, reader)
+            guard let entry, let path = archive_entry_pathname(entry) else { throw CocoaError(.fileReadInvalidFileName) }
+            if archive_read_disk_can_descend(reader) != 0 {
+                try check(archive_read_disk_descend(reader), reader)
+            }
+            let absolute = String(cString: path)
+            guard absolute == source.path || absolute.hasPrefix(source.path + "/") else {
+                throw CocoaError(.fileReadInvalidFileName)
+            }
+            archive_entry_copy_pathname(entry, source.lastPathComponent + absolute.dropFirst(source.path.count))
+            try check(archive_write_header(writer, entry), writer)
+            try buffer.withUnsafeMutableBytes { bytes in
+                while true {
+                    let count = archive_read_data(reader, bytes.baseAddress, bytes.count)
+                    if count == 0 { break }
+                    if count < 0 { try check(Int32(count), reader) }
+                    guard archive_write_data(writer, bytes.baseAddress, count) == count else {
+                        throw ArchiveError("Не удалось записать данные: \(source.lastPathComponent)")
+                    }
+                }
+            }
+            try check(archive_write_finish_entry(writer), writer)
+        }
+    }
+}

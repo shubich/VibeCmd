@@ -5,7 +5,8 @@ let package = Package(
     name: "VibeCmd",
     platforms: [.macOS(.v14)],
     targets: [
-        .target(name: "Files"),
+        .systemLibrary(name: "CArchive"),
+        .target(name: "Files", dependencies: ["CArchive"]),
         .executableTarget(name: "VibeCmd", dependencies: ["Files"]),
         .testTarget(name: "FilesTests", dependencies: ["Files"])
     ]
