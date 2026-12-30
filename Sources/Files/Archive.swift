@@ -21,6 +21,66 @@ private struct ArchiveError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+public struct ArchiveIndex: Sendable {
+    public let root: URL
+    private var children: [String: [String: Entry]] = [:]
+
+    public init(_ url: URL) throws {
+        root = url
+        guard let reader = archive_read_new() else { throw ArchiveError("Не удалось открыть архив.") }
+        defer { archive_read_free(reader) }
+        func check(_ status: Int32) throws {
+            if status != 0 {
+                throw ArchiveError(archive_error_string(reader).map { String(cString: $0) }
+                    ?? "Не удалось прочитать архив (\(status)).")
+            }
+        }
+        try check(archive_read_support_format_zip(reader))
+        try check(archive_read_support_format_7zip(reader))
+        try check(archive_read_support_format_rar(reader))
+        try check(archive_read_support_format_rar5(reader))
+        try check(archive_read_support_format_tar(reader))
+        try check(archive_read_open_filename(reader, url.path, 64 * 1024))
+        children[url.path] = [:]
+        while true {
+            try Task.checkCancellation()
+            var header: OpaquePointer?
+            let status = archive_read_next_header(reader, &header)
+            if status == 1 { break }
+            try check(status)
+            guard let header, let name = archive_entry_pathname_utf8(header) ?? archive_entry_pathname(header),
+                  let path = String(validatingUTF8: name) else { throw CocoaError(.fileReadInvalidFileName) }
+            try check(archive_read_data_skip(reader))
+            let parts = path.split(separator: "/").filter { $0 != "." }
+            guard !path.hasPrefix("/"), !parts.contains("..") else {
+                throw ArchiveError("Архив содержит путь за пределами корневой папки.")
+            }
+            var parent = url
+            for (index, part) in parts.enumerated() {
+                let leaf = index == parts.count - 1
+                let folder = !leaf || path.hasSuffix("/") || archive_entry_filetype(header) == S_IFDIR
+                let key = String(part)
+                let child = parent.appendingPathComponent(key, isDirectory: folder)
+                let previous = children[parent.path]?[key]
+                if previous == nil || (leaf && (folder || previous?.folder == false)) {
+                    let size = !folder && archive_entry_size_is_set(header) != 0
+                        ? Int(exactly: archive_entry_size(header)) : nil
+                    let date = leaf && archive_entry_mtime_is_set(header) != 0
+                        ? Date(timeIntervalSince1970: Double(archive_entry_mtime(header))) : nil
+                    children[parent.path, default: [:]][key] = Entry(id: child, folder: folder, size: size, modified: date)
+                }
+                if folder && children[child.path] == nil { children[child.path] = [:] }
+                parent = child
+            }
+        }
+    }
+
+    public func entries(at directory: URL, hidden: Bool) throws -> [Entry] {
+        guard let contents = children[directory.path] else { throw CocoaError(.fileReadNoSuchFile) }
+        return contents.values.filter { hidden || !$0.name.hasPrefix(".") }
+    }
+}
+
 public struct ArchiveJob: Sendable {
     let sources: [URL]
     let target: URL

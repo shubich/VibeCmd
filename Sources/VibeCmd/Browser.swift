@@ -59,6 +59,7 @@ struct Browser: View {
             Divider()
             HStack {
                 Text("Объектов: \(model.entries.count)")
+                if model.readOnly { Label("Только чтение", systemImage: "lock") }
                 Spacer()
                 if !model.selection.isEmpty {
                     Text("Выбрано: \(model.selection.count)")
@@ -107,9 +108,9 @@ struct Browser: View {
                 Button("Все тома") { model.load(URL(fileURLWithPath: "/Volumes")) }
             } label: { Image(systemName: "externaldrive") }
                 .menuStyle(.borderlessButton).fixedSize().help("Папки и диски")
-            Button("Назад", systemImage: "chevron.left") { model.load(model.back.last, direction: .previous) }
+            Button("Назад", systemImage: "chevron.left") { model.navigate(.previous) }
                 .disabled(model.back.isEmpty)
-            Button("Вперёд", systemImage: "chevron.right") { model.load(model.forward.last, direction: .next) }
+            Button("Вперёд", systemImage: "chevron.right") { model.navigate(.next) }
                 .disabled(model.forward.isEmpty)
             Button("Вверх", systemImage: "arrow.up") { up() }.disabled(model.location.path == "/")
             Menu {
@@ -150,6 +151,11 @@ struct Browser: View {
         activate()
         model.selectContext(entry.id)
         let menu = NSMenu()
+        if model.readOnly {
+            if entry.folder { menu.addItem(FileMenuItem("Открыть") { open(entry) }) }
+            menu.addItem(FileMenuItem("На уровень выше") { up() })
+            return menu
+        }
         menu.addItem(FileMenuItem("Открыть") { open(entry) })
         menu.addItem(FileMenuItem("Свойства") { properties(entry) })
         menu.addItem(FileMenuItem("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) })
@@ -206,7 +212,7 @@ struct Browser: View {
                 case .return: if let item = model.selected.first { open(item) }
                 case .space: perform(.preview)
                 case .delete, .deleteForward, "\u{8}":
-                    if !model.selection.isEmpty && key.phase == .down { perform(.trash) }
+                    if !model.readOnly && !model.selection.isEmpty && key.phase == .down { perform(.trash) }
                 case .upArrow where key.modifiers.contains(.command): up()
                 case "a" where key.modifiers.contains(.command): model.selection = Set(items.map(\.id))
                 case .upArrow, .downArrow, .leftArrow, .rightArrow:
@@ -227,7 +233,7 @@ struct Browser: View {
         let selected = model.selection.contains(entry.id)
         let layout = model.grid ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: Columns.spacing))
         return layout {
-            Thumbnail(entry: entry, grid: model.grid).id(model.grid)
+            Thumbnail(entry: entry, grid: model.grid, archived: model.readOnly).id(model.grid)
                 .frame(width: model.grid ? nil : Columns.icon)
             Text(entry.name).lineLimit(model.grid ? 2 : 1).truncationMode(.middle)
                 .multilineTextAlignment(model.grid ? .center : .leading)
@@ -252,6 +258,7 @@ struct Browser: View {
 private struct Thumbnail: View {
     let entry: Entry
     let grid: Bool
+    let archived: Bool
     @State private var image: NSImage?
     @Environment(\.displayScale) private var scale
 
@@ -260,6 +267,7 @@ private struct Thumbnail: View {
             .resizable().scaledToFit().frame(width: grid ? 76 : 18, height: grid ? 76 : 18)
             .task(id: entry) {
                 image = nil
+                guard !archived else { return }
                 let icon = await Task.detached(priority: .utility) { [entry] in
                     NSWorkspace.shared.icon(forFile: entry.id.path)
                 }.value

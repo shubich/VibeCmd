@@ -92,7 +92,7 @@ struct Commander: View {
             ToolbarItemGroup {
                 Button("Обновить", systemImage: "arrow.clockwise") { refresh() }.keyboardShortcut("r")
                 Button("Свойства", systemImage: "info.circle") { inspected = active.selected.first }
-                    .keyboardShortcut("i").disabled(active.selection.count != 1)
+                    .keyboardShortcut("i").disabled(active.readOnly || active.selection.count != 1)
                 Button(Command.archive.rawValue, systemImage: Command.archive.icon) { perform(.archive) }
                     .keyboardShortcut("k", modifiers: [.command, .shift]).disabled(!available(.archive))
                 Button("Перейти к папке", systemImage: "folder") { perform(.path) }.keyboardShortcut("g", modifiers: [.command, .shift])
@@ -133,6 +133,10 @@ struct Commander: View {
                 swap: { rightActive.toggle(); focus = rightActive },
                 open: { entry in
                     if entry.folder { model.load(entry.id) }
+                    else if model.readOnly { model.error = "В архиве доступен только просмотр списка файлов." }
+                    else if ArchiveFormat(rawValue: entry.id.pathExtension.lowercased()) != nil {
+                        model.load(entry.id, archive: entry.id)
+                    }
                     else if !NSWorkspace.shared.open(entry.id) { failure = "Не удалось открыть \(entry.name)" }
                 }, properties: { inspected = $0 }, perform: perform)
             .frame(minWidth: 415, maxWidth: .infinity)
@@ -141,10 +145,11 @@ struct Commander: View {
     private func refresh() { left.load(); right.load() }
 
     private func available(_ action: Command) -> Bool {
-        switch action {
+        if active.readOnly && action != .path && action != .server { return false }
+        return switch action {
         case .rename, .preview: active.selection.count == 1
         case .edit: active.selection.count == 1 && active.selected.first?.folder == false
-        case .copy, .move: !active.selection.isEmpty && active.location != other.location
+        case .copy, .move: !other.readOnly && !active.selection.isEmpty && active.location != other.location
         case .trash, .archive: !active.selection.isEmpty
         default: true
         }
@@ -153,7 +158,14 @@ struct Commander: View {
     private func perform(_ action: Command) {
         guard !busy, available(action) else { NSSound.beep(); return }
         switch action {
-        case .preview: preview = active.selection.first; return
+        case .preview:
+            if let url = active.selection.first, ArchiveFormat(rawValue: url.pathExtension.lowercased()) != nil,
+               active.selected.first?.folder == false {
+                active.load(url, archive: url)
+            } else {
+                preview = active.selection.first
+            }
+            return
         case .edit:
             guard let file = active.selection.first,
                   let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit")

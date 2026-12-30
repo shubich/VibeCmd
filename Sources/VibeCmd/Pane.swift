@@ -26,8 +26,15 @@ final class Pane {
     }
     private(set) var order = Order.name
     private(set) var ascending = true
-    var back: [URL] = []
-    var forward: [URL] = []
+    struct Place {
+        let url: URL
+        let archive: URL?
+    }
+    private(set) var back: [Place] = []
+    private(set) var forward: [Place] = []
+    private var archiveIndex: ArchiveIndex?
+    var readOnly: Bool { archiveIndex != nil }
+    private var pendingRead: Task<([Entry], [URL: Entry], ArchiveIndex?), Error>?
     private var request = UUID()
     private let key: String
 
@@ -92,37 +99,51 @@ final class Pane {
 
     enum Direction { case normal, previous, next }
 
-    func load(_ destination: URL? = nil, direction: Direction = .normal) {
+    func navigate(_ direction: Direction) {
+        guard let place = direction == .previous ? back.last : forward.last else { return }
+        load(place.url, direction: direction, archive: place.archive)
+    }
+
+    func load(_ destination: URL? = nil, direction: Direction = .normal, archive: URL? = nil) {
         let url = destination ?? location
+        let current = archiveIndex?.root
+        let inside = current.map { url.path == $0.path || url.path.hasPrefix($0.path + "/") } ?? false
+        let root = archive ?? (direction == .normal && inside ? current : nil)
+        let cached = destination != nil && root == current ? archiveIndex : nil
         let token = UUID()
         request = token
+        pendingRead?.cancel()
         loading = true
         error = nil
         let field = order
         let directionAscending = ascending
         let read = Task.detached(priority: .userInitiated) { [hidden] in
-            let items = try Entry.read(url, hidden: hidden)
+            let archive = try cached ?? root.map { try ArchiveIndex($0) }
+            let items = try archive?.entries(at: url, hidden: hidden) ?? Entry.read(url, hidden: hidden)
             return (Self.sorted(items, by: field, ascending: directionAscending),
-                    Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
+                    Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }), archive)
         }
+        pendingRead = read
         Task {
-            defer { if request == token { loading = false } }
+            defer { if request == token { loading = false; pendingRead = nil } }
             do {
-                let (result, index) = try await read.value
+                let (result, index, archive) = try await read.value
                 guard token == request else { return }
                 if url != location {
+                    let old = Place(url: location, archive: current)
                     switch direction {
-                    case .normal: back.append(location); forward.removeAll()
-                    case .previous: back.removeLast(); forward.append(location)
-                    case .next: forward.removeLast(); back.append(location)
+                    case .normal: back.append(old); forward.removeAll()
+                    case .previous: back.removeLast(); forward.append(old)
+                    case .next: forward.removeLast(); back.append(old)
                     }
                     location = url
-                    UserDefaults.standard.set(url, forKey: key)
+                    if archive == nil { UserDefaults.standard.set(url, forKey: key) }
                     search = ""
                     selection.removeAll()
                     anchor = nil
                     cursor = nil
                 }
+                archiveIndex = archive
                 byURL = index
                 entries = field == order && directionAscending == ascending
                     ? result : Self.sorted(result, by: order, ascending: ascending)
