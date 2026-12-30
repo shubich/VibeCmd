@@ -12,6 +12,8 @@ final class Pane {
     private var byURL: [URL: Entry] = [:]
     private(set) var visible: [Entry] = []
     var selection = Set<URL>()
+    private var anchor: URL?
+    private var cursor: URL?
     var grid: Bool
     var hidden = false
     var loading = false
@@ -63,6 +65,31 @@ final class Pane {
         return entries.filter { selection.contains($0.id) }
     }
 
+    func select(_ id: URL, extending: Bool = false, toggling: Bool = false) {
+        if extending, let anchor, let start = visible.firstIndex(where: { $0.id == anchor }),
+           let end = visible.firstIndex(where: { $0.id == id }) {
+            let range = visible[min(start, end)...max(start, end)].map(\.id)
+            if toggling { selection.formUnion(range) } else { selection = Set(range) }
+        } else {
+            if toggling { selection.formSymmetricDifference([id]) } else { selection = [id] }
+            anchor = id
+        }
+        cursor = id
+    }
+
+    func selectContext(_ id: URL) {
+        if !selection.contains(id) { select(id) }
+    }
+
+    func moveCursor(by delta: Int, extending: Bool) -> URL? {
+        guard !visible.isEmpty else { return nil }
+        let current = visible.firstIndex { $0.id == cursor }
+        let index = min(visible.count - 1, max(0, current.map { $0 + delta } ?? 0))
+        let id = visible[index].id
+        select(id, extending: extending)
+        return id
+    }
+
     enum Direction { case normal, previous, next }
 
     func load(_ destination: URL? = nil, direction: Direction = .normal) {
@@ -93,6 +120,8 @@ final class Pane {
                     UserDefaults.standard.set(url, forKey: key)
                     search = ""
                     selection.removeAll()
+                    anchor = nil
+                    cursor = nil
                 }
                 byURL = index
                 entries = field == order && directionAscending == ascending

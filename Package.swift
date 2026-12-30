@@ -8,6 +8,6 @@ let package = Package(
         .systemLibrary(name: "CArchive"),
         .target(name: "Files", dependencies: ["CArchive"]),
         .executableTarget(name: "VibeCmd", dependencies: ["Files"]),
-        .testTarget(name: "FilesTests", dependencies: ["Files"])
+        .testTarget(name: "FilesTests", dependencies: ["Files", "VibeCmd"])
     ]
 )

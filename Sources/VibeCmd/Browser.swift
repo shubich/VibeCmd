@@ -13,7 +13,6 @@ struct Browser: View {
     let open: (Entry) -> Void
     let properties: (Entry) -> Void
     let perform: (Command) -> Void
-    @State private var anchor: URL?
     @State private var volumes: [URL] = []
 
     private enum Columns {
@@ -147,21 +146,40 @@ struct Browser: View {
         if model.location.path != "/" { model.load(model.location.deletingLastPathComponent()) }
     }
 
-    @ViewBuilder
-    private func menu(for entry: Entry) -> some View {
-        Button("Открыть") { activate(); open(entry) }
-        Button("Свойства", systemImage: "info.circle") { activate(); properties(entry) }
-        Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) }
-        Divider()
-        ForEach([Command.rename, .preview, .copy, .move, .archive, .trash]) { action in
-            Button(action.rawValue, systemImage: action.icon) {
-                activate()
-                if !model.selection.contains(entry.id) || action == .rename || action == .preview {
-                    model.selection = [entry.id]
-                }
+    private func menu(for entry: Entry) -> NSMenu {
+        activate()
+        model.selectContext(entry.id)
+        let menu = NSMenu()
+        menu.addItem(FileMenuItem("Открыть") { open(entry) })
+        menu.addItem(FileMenuItem("Свойства") { properties(entry) })
+        menu.addItem(FileMenuItem("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) })
+        menu.addItem(.separator())
+        for action in [Command.rename, .preview, .copy, .move, .archive, .trash] {
+            let item = FileMenuItem(action.rawValue) {
+                if action == .rename || action == .preview { model.select(entry.id) }
                 perform(action)
             }
+            item.image = NSImage(systemSymbolName: action.icon, accessibilityDescription: nil)
+            menu.addItem(item)
         }
+        return menu
+    }
+
+    private func pointer(_ entry: Entry, items: [Entry], columns: Int) -> FilePointer {
+        FilePointer(select: { flags in
+            activate()
+            model.select(entry.id, extending: flags.contains(.shift), toggling: flags.contains(.command))
+        }, open: {
+            activate()
+            model.select(entry.id)
+            open(entry)
+        }, context: { menu(for: entry) }, drag: { dx, dy in
+            guard let start = items.firstIndex(of: entry) else { return }
+            let width = model.grid ? columns : 1
+            let column = min(width - 1, max(0, start % width + dx))
+            let index = min(items.count - 1, max(0, (start / width + dy) * width + column))
+            model.select(items[index].id, extending: true)
+        }, grid: model.grid)
     }
 
     private func contents(_ items: [Entry], columns: Int) -> some View {
@@ -170,26 +188,7 @@ struct Browser: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6),
                                          count: model.grid ? columns : 1), spacing: model.grid ? 6 : 1) {
                     ForEach(items) { entry in
-                        cell(entry)
-                            .onTapGesture {
-                                activate()
-                                let flags = NSEvent.modifierFlags
-                                if flags.contains(.shift), let anchor,
-                                   let start = items.firstIndex(where: { $0.id == anchor }),
-                                   let end = items.firstIndex(of: entry) {
-                                    model.selection = Set(items[min(start, end)...max(start, end)].map(\.id))
-                                } else {
-                                    if flags.contains(.command) { model.selection.formSymmetricDifference([entry.id]) }
-                                    else { model.selection = [entry.id] }
-                                    anchor = entry.id
-                                }
-                            }
-                            .simultaneousGesture(TapGesture(count: 2).onEnded {
-                                activate()
-                                model.selection = [entry.id]
-                                open(entry)
-                            })
-                            .contextMenu { menu(for: entry) }
+                        cell(entry).overlay { pointer(entry, items: items, columns: columns) }
                     }
                 }.padding(Columns.outerInset)
             }
@@ -206,18 +205,17 @@ struct Browser: View {
                 case .tab: swap()
                 case .return: if let item = model.selected.first { open(item) }
                 case .space: perform(.preview)
-                case .delete: up()
+                case .delete, .deleteForward, "\u{8}":
+                    if !model.selection.isEmpty && key.phase == .down { perform(.trash) }
+                case .upArrow where key.modifiers.contains(.command): up()
                 case "a" where key.modifiers.contains(.command): model.selection = Set(items.map(\.id))
                 case .upArrow, .downArrow, .leftArrow, .rightArrow:
                     guard !items.isEmpty else { return .handled }
                     let step = model.grid ? columns : 1
                     let delta = key.key == .upArrow ? -step : key.key == .downArrow ? step : key.key == .leftArrow ? -1 : 1
-                    let current = items.firstIndex { model.selection.contains($0.id) }
-                    let index = min(items.count - 1, max(0, current.map { $0 + delta } ?? 0))
-                    let id = items[index].id
-                    model.selection = [id]
-                    anchor = id
-                    proxy.scrollTo(id)
+                    if let id = model.moveCursor(by: delta, extending: key.modifiers.contains(.shift)) {
+                        proxy.scrollTo(id)
+                    }
                 default: return .ignored
                 }
                 return .handled
