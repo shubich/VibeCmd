@@ -301,7 +301,9 @@ struct Commander: View {
                         let shown = result.failures.prefix(5).joined(separator: "\n")
                         let remaining = result.failures.count - min(5, result.failures.count)
                         let more = remaining > 0 ? "\nЕщё не скопировано: \(remaining)." : ""
-                        failure = "Скопировано: \(result.copied.count) из \(items.count).\n\n\(shown)\(more)"
+                        let skipped = items.count - result.copied.count - result.failures.count
+                        let stopped = skipped > 0 ? "\nНе обработано после остановки: \(skipped)." : ""
+                        failure = "Скопировано: \(result.copied.count) из \(items.count).\n\n\(shown)\(more)\(stopped)"
                     }
                 } catch { failure = error.localizedDescription }
             }

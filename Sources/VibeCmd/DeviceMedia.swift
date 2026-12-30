@@ -14,6 +14,55 @@ struct DeviceCopyResult {
     var failures: [String] = []
 }
 
+struct DeviceRequestTimeout: LocalizedError {
+    var errorDescription: String? { "Устройство перестало отвечать. Разблокируйте iPhone или подключите его заново." }
+}
+
+enum DeviceRequest {
+    @MainActor
+    static func wait<Value: Sendable>(
+        idleTimeout: Duration,
+        start: (@escaping @Sendable (Result<Value, Error>) -> Void) -> Progress?
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let (stream, reply) = AsyncThrowingStream<Value, Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let progress = start { result in
+            switch result {
+            case .success(let value): reply.yield(value); reply.finish()
+            case .failure(let error): reply.finish(throwing: error)
+            }
+        }
+        let watchdog = Task {
+            let clock = ContinuousClock()
+            var lastProgress = progress?.completedUnitCount
+            var deadline = clock.now.advanced(by: idleTimeout)
+            while !Task.isCancelled {
+                do { try await Task.sleep(until: min(deadline, clock.now.advanced(by: .seconds(1))), clock: clock) }
+                catch { return }
+                let completed = progress?.completedUnitCount
+                if completed != lastProgress {
+                    lastProgress = completed
+                    deadline = clock.now.advanced(by: idleTimeout)
+                } else if clock.now >= deadline {
+                    reply.finish(throwing: DeviceRequestTimeout())
+                    return
+                }
+            }
+        }
+        defer { watchdog.cancel() }
+        do {
+            var iterator = stream.makeAsyncIterator()
+            let value = try await iterator.next()
+            try Task.checkCancellation()
+            guard let value else { throw CocoaError(.fileReadUnknown) }
+            return value
+        } catch {
+            if error is DeviceRequestTimeout || error is CancellationError { progress?.cancel() }
+            throw error
+        }
+    }
+}
+
 @MainActor @Observable
 final class DeviceCatalog: NSObject {
     private let browser = ICDeviceBrowser()
@@ -179,93 +228,47 @@ final class DeviceCatalog: NSObject {
         for item in items {
             do {
                 try checkAccess(to: camera)
-                let work = staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                let download = work.appendingPathComponent("download", isDirectory: true)
-                try manager.createDirectory(at: download, withIntermediateDirectories: true)
-                let file = try await downloadFile(item.file, from: camera, work: work, download: download)
+                let download = staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try manager.createDirectory(at: download, withIntermediateDirectories: false)
+                let file = try await downloadFile(item.file, to: download)
                 try FileAction.move(directory).run([file])
                 result.copied.insert(item.id)
             } catch {
-                result.failures.append("\(item.name): \(error.localizedDescription)")
+                let detail = (error as? ICReturn)?.code == .downloadFailed
+                    ? "iPhone не отдал файл по USB (−9934)."
+                    : error.localizedDescription
+                result.failures.append("\(item.name): \(detail)")
+                if error is DeviceRequestTimeout {
+                    camera.cancelDownload()
+                    break
+                }
             }
         }
         return result
     }
 
-    private func downloadFile(_ file: ICCameraFile, from camera: ICCameraDevice, work: URL, download: URL) async throws -> URL {
-        let filename: String
-        do {
-            filename = try await withCheckedThrowingContinuation { continuation in
-                _ = file.requestDownload(options: [
-                    .downloadsDirectoryURL: download,
-                    .overwrite: false,
-                    .deleteAfterSuccessfulDownload: false
-                ]) { name, error in
-                    if let error { continuation.resume(throwing: error) }
-                    else if let name { continuation.resume(returning: name) }
-                    else { continuation.resume(throwing: CocoaError(.fileReadUnknown)) }
-                }
+    private func downloadFile(_ file: ICCameraFile, to download: URL) async throws -> URL {
+        let filename: String = try await DeviceRequest.wait(idleTimeout: .seconds(30)) { complete in
+            file.requestDownload(options: [
+                .downloadsDirectoryURL: download,
+                .overwrite: false,
+                .deleteAfterSuccessfulDownload: false
+            ]) { name, error in
+                if let error { complete(.failure(error)) }
+                else if let name { complete(.success(name)) }
+                else { complete(.failure(CocoaError(.fileReadUnknown))) }
             }
-        } catch where (error as? ICReturn)?.code == .downloadFailed {
-            let detail: String
-            do {
-                guard file.fileSize > 0, let name = file.name ?? file.originalFilename else { throw error }
-                let output = try fileURL(name, in: work)
-                try await readFile(file, from: camera, to: output)
-                return output
-            } catch { detail = error.localizedDescription }
-            throw DeviceReadFailure(detail: detail)
         }
-        return try fileURL(filename, in: download)
-    }
-
-    private func fileURL(_ name: String, in directory: URL) throws -> URL {
-        guard !["", ".", ".."].contains(name), !name.contains("/"), !name.contains("\0") else {
+        guard !["", ".", ".."].contains(filename), !filename.contains("/"), !filename.contains("\0") else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
-        return directory.appendingPathComponent(name, isDirectory: false)
+        return download.appendingPathComponent(filename, isDirectory: false)
     }
 
     private func checkAccess(to camera: ICCameraDevice) throws {
         guard current === camera, !restricted else { throw CocoaError(.fileReadNoPermission) }
     }
 
-    private func readFile(_ file: ICCameraFile, from camera: ICCameraDevice, to output: URL) async throws {
-        try Data().write(to: output, options: .withoutOverwriting)
-        let handle = try FileHandle(forWritingTo: output)
-        var closed = false
-        defer {
-            if !closed {
-                do { try handle.close() }
-                catch { Logger(subsystem: "local.vibecmd.app", category: "DeviceMedia").error("Import file close: \(error.localizedDescription)") }
-            }
-        }
-        let size = file.fileSize
-        var offset: Int64 = 0
-        while offset < size {
-            try checkAccess(to: camera)
-            let length = min(1024 * 1024, size - offset)
-            let data: Data = try await withCheckedThrowingContinuation { continuation in
-                file.requestReadData(atOffset: offset, length: length) { data, error in
-                    if let error { continuation.resume(throwing: error) }
-                    else if let data { continuation.resume(returning: data) }
-                    else { continuation.resume(throwing: CocoaError(.fileReadUnknown)) }
-                }
-            }
-            guard !data.isEmpty, data.count <= length else { throw CocoaError(.fileReadCorruptFile) }
-            try handle.write(contentsOf: data)
-            offset += Int64(data.count)
-        }
-        try handle.close()
-        closed = true
-    }
-
-    private struct DeviceReadFailure: LocalizedError {
-        let detail: String
-        var errorDescription: String? {
-            "iPhone не отдал файл по USB (−9934). \(detail) Проверьте, что iPhone разблокирован и оригинал загружен на устройство."
-        }
-    }
 }
 
 // Image Capture delivers browser and camera delegate events on the main thread.
@@ -351,12 +354,22 @@ struct DeviceMediaView: View {
         thumbnail = nil
         previewMessage = "Загрузка миниатюры…"
         guard let item else { return }
-        let data: Data? = await withCheckedContinuation { continuation in
-            item.file.requestThumbnailData(options: nil) { data, _ in continuation.resume(returning: data) }
+        do {
+            let data: Data? = try await DeviceRequest.wait(idleTimeout: .seconds(5)) { complete in
+                item.file.requestThumbnailData(options: nil) { data, error in
+                    if let error { complete(.failure(error)) }
+                    else { complete(.success(data)) }
+                }
+                return nil
+            }
+            thumbnail = data.flatMap(NSImage.init(data:))
+            if thumbnail == nil { previewMessage = "Миниатюра недоступна." }
+        } catch {
+            guard !Task.isCancelled else { return }
+            previewMessage = error is DeviceRequestTimeout
+                ? "Устройство не ответило на запрос миниатюры."
+                : "Миниатюра недоступна через USB."
         }
-        guard !Task.isCancelled else { return }
-        thumbnail = data.flatMap(NSImage.init(data:))
-        if thumbnail == nil { previewMessage = "Миниатюра недоступна. Скопируйте файл, чтобы открыть его." }
     }
 }
 
