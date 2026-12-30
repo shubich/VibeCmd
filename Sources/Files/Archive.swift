@@ -21,12 +21,9 @@ private struct ArchiveError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-public struct ArchiveIndex: Sendable {
-    public let root: URL
-    private var children: [String: [String: Entry]] = [:]
-
-    public init(_ url: URL) throws {
-        root = url
+private enum ArchiveReader {
+    static func visit(_ url: URL, password: String? = nil,
+                      process: (OpaquePointer, OpaquePointer, String, [Substring]) throws -> Int32) throws {
         guard let reader = archive_read_new() else { throw ArchiveError("Не удалось открыть архив.") }
         defer { archive_read_free(reader) }
         func check(_ status: Int32) throws {
@@ -40,8 +37,10 @@ public struct ArchiveIndex: Sendable {
         try check(archive_read_support_format_rar(reader))
         try check(archive_read_support_format_rar5(reader))
         try check(archive_read_support_format_tar(reader))
+        if let password, !password.isEmpty {
+            try check(archive_read_add_passphrase(reader, password))
+        }
         try check(archive_read_open_filename(reader, url.path, 64 * 1024))
-        children[url.path] = [:]
         while true {
             try Task.checkCancellation()
             var header: OpaquePointer?
@@ -50,11 +49,23 @@ public struct ArchiveIndex: Sendable {
             try check(status)
             guard let header, let name = archive_entry_pathname_utf8(header) ?? archive_entry_pathname(header),
                   let path = String(validatingUTF8: name) else { throw CocoaError(.fileReadInvalidFileName) }
-            try check(archive_read_data_skip(reader))
             let parts = path.split(separator: "/").filter { $0 != "." }
             guard !path.hasPrefix("/"), !parts.contains("..") else {
                 throw ArchiveError("Архив содержит путь за пределами корневой папки.")
             }
+            try check(process(reader, header, path, parts))
+        }
+    }
+}
+
+public struct ArchiveIndex: Sendable {
+    public let root: URL
+    private var children: [String: [String: Entry]] = [:]
+
+    public init(_ url: URL) throws {
+        root = url
+        children[url.path] = [:]
+        try ArchiveReader.visit(url) { reader, header, path, parts in
             var parent = url
             for (index, part) in parts.enumerated() {
                 let leaf = index == parts.count - 1
@@ -72,12 +83,61 @@ public struct ArchiveIndex: Sendable {
                 if folder && children[child.path] == nil { children[child.path] = [:] }
                 parent = child
             }
+            return archive_read_data_skip(reader)
         }
     }
 
     public func entries(at directory: URL, hidden: Bool) throws -> [Entry] {
         guard let contents = children[directory.path] else { throw CocoaError(.fileReadNoSuchFile) }
         return contents.values.filter { hidden || !$0.name.hasPrefix(".") }
+    }
+}
+
+private func publishArchiveOutput(at target: URL, build: (URL) throws -> Void) throws {
+    let fm = FileManager.default
+    guard !fm.fileExists(atPath: target.path) else { throw CocoaError(.fileWriteFileExists) }
+    let directory = target.deletingLastPathComponent().resolvingSymlinksInPath()
+    let staging = directory.appendingPathComponent(".VibeCmd-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer {
+        do { try fm.removeItem(at: staging) }
+        catch { NSLog("VibeCmd: не удалось удалить временную папку: %@", error.localizedDescription) }
+    }
+    let output = staging.appendingPathComponent(target.lastPathComponent, isDirectory: target.hasDirectoryPath)
+    try build(output)
+    guard renamex_np(output.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+}
+
+public enum ArchiveExtraction {
+    public static func extract(_ archive: URL, to target: URL, password: String? = nil) throws {
+        try publishArchiveOutput(at: target) { output in
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+            // Foundation can shorten /private/var to /var, which libarchive sees as a symlink.
+            guard let resolved = realpath(output.path, nil) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { free(resolved) }
+            let root = String(cString: resolved)
+            let flags = ARCHIVE_EXTRACT_NO_OVERWRITE | ARCHIVE_EXTRACT_TIME |
+                ARCHIVE_EXTRACT_SECURE_SYMLINKS | ARCHIVE_EXTRACT_SECURE_NODOTDOT
+            try ArchiveReader.visit(archive, password: password) { reader, header, path, parts in
+                let type = archive_entry_filetype(header)
+                guard archive_entry_symlink(header) == nil, archive_entry_hardlink(header) == nil,
+                      type == S_IFDIR || type == S_IFREG else {
+                    throw ArchiveError("Распаковка ссылок и специальных файлов не поддерживается: \(path)")
+                }
+                if parts.isEmpty && type == S_IFDIR { return archive_read_data_skip(reader) }
+                guard !parts.isEmpty else { throw CocoaError(.fileReadInvalidFileName) }
+                let destination = root + "/" + parts.joined(separator: "/")
+                if type == S_IFREG && FileManager.default.fileExists(atPath: destination) {
+                    throw ArchiveError("Повторяющееся имя в архиве: \(path)")
+                }
+                archive_entry_copy_pathname(header, destination)
+                return archive_read_extract(reader, header, Int32(flags))
+            }
+        }
     }
 }
 
@@ -107,7 +167,6 @@ public struct ArchiveJob: Sendable {
         if let password, format != .zip || password.isEmpty || password.contains("\0") {
             throw ArchiveError("Для защиты паролем выберите ZIP и введите непустой пароль.")
         }
-        if fm.fileExists(atPath: target.path) { throw CocoaError(.fileWriteFileExists) }
         for source in sources {
             guard try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { continue }
             var relation = FileManager.URLRelationship.other
@@ -115,20 +174,12 @@ public struct ArchiveJob: Sendable {
             guard relation == .other else { throw ArchiveError("Нельзя сохранить архив внутри архивируемой папки.") }
         }
 
-        let staging = directory.appendingPathComponent(".VibeCmd-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer {
-            do { try fm.removeItem(at: staging) }
-            catch { NSLog("VibeCmd: не удалось удалить временную папку: %@", error.localizedDescription) }
-        }
-        let output = staging.appendingPathComponent("archive.\(format.rawValue)")
-        if format == .rar {
-            try writeRAR(output, parent: parent)
-        } else {
-            try writeArchive(output)
-        }
-        guard renamex_np(output.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        try publishArchiveOutput(at: target) { output in
+            if format == .rar {
+                try writeRAR(output, parent: parent)
+            } else {
+                try writeArchive(output)
+            }
         }
     }
 

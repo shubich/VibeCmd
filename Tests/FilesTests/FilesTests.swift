@@ -51,12 +51,30 @@ final class FilesTests: XCTestCase {
             XCTAssertEqual(children.map(\.name), [".hidden"])
             XCTAssertEqual(children.first?.size, content.count)
             XCTAssertFalse(FileManager.default.fileExists(atPath: nested.id.path))
+            let destination = root.appendingPathComponent("unpacked-\(format.rawValue)", isDirectory: true)
+            try ArchiveExtraction.extract(target, to: destination)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("Папка/.hidden")), content)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("two words")), Data([1, 2]))
+            XCTAssertThrowsError(try ArchiveExtraction.extract(target, to: destination))
             let extracted = root.appendingPathComponent("out-\(format.rawValue)")
             try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false)
             XCTAssertEqual(try extract(target, to: extracted), 0)
             XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("Папка/.hidden")), content)
             XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("two words")), Data([1, 2]))
         }
+    }
+
+    func testArchiveWithLinkLeavesNoPartialFolder() throws {
+        let source = root.appendingPathComponent("file")
+        let link = root.appendingPathComponent("link")
+        let tar = root.appendingPathComponent("test.tar")
+        let target = root.appendingPathComponent("unpacked", isDirectory: true)
+        try Data([1]).write(to: source)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+        try ArchiveJob(sources: [source, link], target: tar, format: .tar, level: .store, password: nil).run()
+        XCTAssertThrowsError(try ArchiveExtraction.extract(tar, to: target))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).count, 3)
     }
 
     func testPasswordZIPAndRecursiveDestination() throws {
@@ -67,6 +85,11 @@ final class FilesTests: XCTestCase {
         XCTAssertThrowsError(try ArchiveJob(sources: [root], target: zip, format: .zip, level: .fast, password: nil).run())
         try ArchiveJob(sources: [source], target: zip, format: .zip, level: .store, password: "test-only").run()
         XCTAssertEqual(try ArchiveIndex(zip).entries(at: zip, hidden: false).map(\.name), ["photo.jpg"])
+        let output = root.appendingPathComponent("photos", isDirectory: true)
+        XCTAssertThrowsError(try ArchiveExtraction.extract(zip, to: output, password: "incorrect"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        try ArchiveExtraction.extract(zip, to: output, password: "test-only")
+        XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("photo.jpg")), content)
         for password in ["incorrect", "test-only"] {
             let destination = root.appendingPathComponent(password)
             try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)

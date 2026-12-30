@@ -12,6 +12,16 @@ int archive_read_support_format_rar(struct archive *);
 int archive_read_support_format_rar5(struct archive *);
 int archive_read_support_format_tar(struct archive *);
 int archive_read_open_filename(struct archive *, const char *, size_t);
+int archive_read_add_passphrase(struct archive *, const char *);
+const char *archive_entry_hardlink(struct archive_entry *);
+const char *archive_entry_symlink(struct archive_entry *);
+int archive_read_extract(struct archive *, struct archive_entry *, int);
+enum {
+    ARCHIVE_EXTRACT_NO_OVERWRITE = 0x0008,
+    ARCHIVE_EXTRACT_TIME = 0x0004,
+    ARCHIVE_EXTRACT_SECURE_SYMLINKS = 0x0100,
+    ARCHIVE_EXTRACT_SECURE_NODOTDOT = 0x0200
+};
 int archive_read_data_skip(struct archive *);
 const char *archive_entry_pathname_utf8(struct archive_entry *);
 mode_t archive_entry_filetype(struct archive_entry *);
