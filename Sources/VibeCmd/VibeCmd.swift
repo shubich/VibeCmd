@@ -30,6 +30,7 @@ enum Command: String, CaseIterable, Identifiable {
     case rename = "Переименовать", preview = "Просмотр", edit = "Редактор"
     case copy = "Копировать", move = "Переместить", create = "Новая папка", trash = "В Корзину"
     case server = "Подключиться к серверу", path = "Перейти к папке"
+    case archive = "Сжать…"
     var id: Self { self }
     var icon: String {
         switch self {
@@ -42,6 +43,7 @@ enum Command: String, CaseIterable, Identifiable {
         case .trash: "trash"
         case .server: "network"
         case .path: "folder"
+        case .archive: "archivebox"
         }
     }
 }
@@ -91,6 +93,8 @@ struct Commander: View {
                 Button("Обновить", systemImage: "arrow.clockwise") { refresh() }.keyboardShortcut("r")
                 Button("Свойства", systemImage: "info.circle") { inspected = active.selected.first }
                     .keyboardShortcut("i").disabled(active.selection.count != 1)
+                Button(Command.archive.rawValue, systemImage: Command.archive.icon) { perform(.archive) }
+                    .keyboardShortcut("k", modifiers: [.command, .shift]).disabled(!available(.archive))
                 Button("Перейти к папке", systemImage: "folder") { perform(.path) }.keyboardShortcut("g", modifiers: [.command, .shift])
                 Button("Подключиться к SMB", systemImage: "network") { perform(.server) }.keyboardShortcut("k")
                 Toggle(isOn: Binding(get: { active.hidden }, set: { active.hidden = $0; active.load() })) {
@@ -105,7 +109,14 @@ struct Commander: View {
             Properties(entry: entry)
         }
         .sheet(item: $prompt, onDismiss: { focus = rightActive }) { action in
-            dialog(action)
+            if action == .archive {
+                ArchiveDialog(sources: active.selected.map(\.id), directory: active.location) { job in
+                    prompt = nil
+                    execute { try job.run() }
+                }
+            } else {
+                dialog(action)
+            }
         }
         .alert("Не удалось выполнить операцию", isPresented: Binding(
             get: { failure != nil }, set: { if !$0 { failure = nil } }
@@ -134,7 +145,7 @@ struct Commander: View {
         case .rename, .preview: active.selection.count == 1
         case .edit: active.selection.count == 1 && active.selected.first?.folder == false
         case .copy, .move: !active.selection.isEmpty && active.location != other.location
-        case .trash: !active.selection.isEmpty
+        case .trash, .archive: !active.selection.isEmpty
         default: true
         }
     }
@@ -204,12 +215,16 @@ struct Commander: View {
                 return
             }
             return
-        case .preview, .edit: return
+        case .preview, .edit, .archive: return
         }
         let urls = active.selected.map(\.id)
+        execute { try operation.run(urls) }
+    }
+
+    private func execute(_ work: @escaping @Sendable () throws -> Void) {
         busy = true
         Task {
-            do { try await Task.detached(priority: .userInitiated) { try operation.run(urls) }.value }
+            do { try await Task.detached(priority: .userInitiated, operation: work).value }
             catch { failure = error.localizedDescription }
             busy = false
             refresh()

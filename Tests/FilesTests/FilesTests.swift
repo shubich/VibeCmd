@@ -66,6 +66,22 @@ final class FilesTests: XCTestCase {
                 XCTAssertEqual(status, 0)
                 XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("photo.jpg")), content)
             }
+
+        }
+    }
+
+    func testCompressionLevels() throws {
+        let source = root.appendingPathComponent("repeated.txt")
+        let content = Data(repeating: 65, count: 64_000)
+        try content.write(to: source)
+        for format in [ArchiveFormat.zip, .sevenZip] {
+            for level in Compression.allCases {
+                let target = root.appendingPathComponent("level-\(level.rawValue).\(format.rawValue)")
+                try ArchiveJob(sources: [source], target: target, format: format, level: level, password: nil).run()
+                let bytes = try XCTUnwrap(target.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                if level == .store { XCTAssertGreaterThanOrEqual(bytes, content.count) }
+                else { XCTAssertLessThan(bytes, content.count) }
+            }
         }
     }
 

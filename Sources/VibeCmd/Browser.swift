@@ -153,7 +153,7 @@ struct Browser: View {
         Button("Свойства", systemImage: "info.circle") { activate(); properties(entry) }
         Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) }
         Divider()
-        ForEach([Command.rename, .preview, .copy, .move, .trash]) { action in
+        ForEach([Command.rename, .preview, .copy, .move, .archive, .trash]) { action in
             Button(action.rawValue, systemImage: action.icon) {
                 activate()
                 if !model.selection.contains(entry.id) || action == .rename || action == .preview {
