@@ -1,5 +1,7 @@
 import XCTest
 import Files
+import ImageIO
+import UniformTypeIdentifiers
 
 final class FilesTests: XCTestCase {
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -10,6 +12,27 @@ final class FilesTests: XCTestCase {
 
     override func tearDownWithError() throws {
         try FileManager.default.removeItem(at: root)
+    }
+
+    func testPortraitPhotoMetadata() async throws {
+        let url = root.appendingPathComponent("portrait.jpg")
+        let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 16, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        let metadata: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "Canon", kCGImagePropertyTIFFModel: "Canon EOS R5"],
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifISOSpeedRatings: [100]]
+        ]
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), metadata as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let result = try await MediaInfo.read(url)
+        let info = try XCTUnwrap(result)
+        XCTAssertEqual(info.resolution, "16 × 32")
+        XCTAssertEqual(info.camera, "Canon EOS R5")
+        XCTAssertEqual(info.exposure, "ISO 100")
+        XCTAssertNil(info.lens)
     }
 
     func testTransferAndConflict() throws {

@@ -5,6 +5,8 @@ struct Properties: View {
     let entry: Entry
     @Environment(\.dismiss) private var dismiss
     @State private var details: Details?
+    @State private var media: MediaInfo?
+    @State private var readingMedia = false
     @State private var failure: String?
 
     private struct Details: Sendable {
@@ -21,27 +23,18 @@ struct Properties: View {
             Label("Свойства", systemImage: "info.circle").font(.title2.bold())
             Text(entry.name).font(.headline).textSelection(.enabled)
             Divider()
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
-                row("Путь", entry.id.path)
-                if let details {
-                    row("Тип", details.localizedTypeDescription)
-                    if !entry.folder, let bytes = details.fileSize {
-                        row("Размер", "\(bytes.formatted()) байт")
-                    }
-                    row("Создан", details.creationDate?.formatted())
-                    row("Изменён", details.contentModificationDate?.formatted())
-                    row("Чтение", details.isReadable.map { $0 ? "Да" : "Нет" })
-                    row("Запись", details.isWritable.map { $0 ? "Да" : "Нет" })
-                }
-            }.textSelection(.enabled)
+            ViewThatFits(in: .vertical) {
+                fields.fixedSize(horizontal: false, vertical: true)
+                ScrollView { fields }
+            }.frame(maxHeight: 440)
             if let failure { Text(failure).foregroundStyle(.red) }
-            else if details == nil { ProgressView().controlSize(.small) }
+            else if details == nil || readingMedia { ProgressView().controlSize(.small) }
             HStack {
                 Spacer()
                 Button("Закрыть") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24).frame(width: 470)
+        .padding(24).frame(width: 500)
         .task(id: entry.id) {
             let url = entry.id
             do {
@@ -57,8 +50,44 @@ struct Properties: View {
                                    contentModificationDate: values.contentModificationDate,
                                    isReadable: values.isReadable, isWritable: values.isWritable)
                 }.value
-            } catch { failure = error.localizedDescription }
+            } catch {
+                failure = error.localizedDescription
+                return
+            }
+            guard !entry.folder, !Task.isCancelled else { return }
+            readingMedia = true
+            defer { readingMedia = false }
+            do { media = try await MediaInfo.read(url) }
+            catch { failure = "Не удалось прочитать медиаданные: \(error.localizedDescription)" }
         }
+    }
+
+    private var fields: some View {
+        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+            row("Путь", entry.id.path)
+            if let details {
+                row("Тип", details.localizedTypeDescription)
+                if !entry.folder, let bytes = details.fileSize {
+                    row("Размер", "\(bytes.formatted()) байт")
+                }
+                row("Создан", details.creationDate?.formatted())
+                row("Изменён", details.contentModificationDate?.formatted())
+                row("Чтение", details.isReadable.map { $0 ? "Да" : "Нет" })
+                row("Запись", details.isWritable.map { $0 ? "Да" : "Нет" })
+            }
+            if let media {
+                Text(media.title).font(.headline).padding(.top, 6)
+                if let value = media.resolution { row("Разрешение", value) }
+                if let value = media.duration { row("Длительность", value) }
+                if let value = media.frameRate { row("Частота кадров", value) }
+                if let value = media.videoCodec { row("Видеокодек", value) }
+                if let value = media.audioCodec { row("Аудиокодек", value) }
+                if let value = media.camera { row("Камера", value) }
+                if let value = media.lens { row("Объектив", value) }
+                if let value = media.exposure { row("Параметры", value) }
+                if let value = media.captured { row("Дата съёмки", value) }
+            }
+        }.textSelection(.enabled)
     }
 
     private func row(_ title: String, _ value: String?) -> some View {
