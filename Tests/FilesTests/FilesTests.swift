@@ -14,6 +14,22 @@ final class FilesTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
     }
 
+    func testFolderSizeIncludesHiddenAndNestedFilesButDoesNotFollowLinks() async throws {
+        let nested = root.appendingPathComponent(".nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        let empty = try await FolderSize.calculate(at: root)
+        XCTAssertEqual(empty.bytes, 0)
+        XCTAssertFalse(empty.incomplete)
+
+        let file = root.appendingPathComponent("file")
+        try Data([1, 2, 3]).write(to: file)
+        try Data([4, 5]).write(to: nested.appendingPathComponent(".hidden"))
+        try FileManager.default.createSymbolicLink(at: nested.appendingPathComponent("link"), withDestinationURL: file)
+        let size = try await FolderSize.calculate(at: root)
+        XCTAssertEqual(size.bytes, 5)
+        XCTAssertFalse(size.incomplete)
+    }
+
     func testPortraitPhotoMetadata() async throws {
         let url = root.appendingPathComponent("portrait.jpg")
         let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 16, bitsPerComponent: 8,

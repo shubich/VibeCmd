@@ -20,6 +20,44 @@ public struct Entry: Identifiable, Hashable, Sendable {
     }
 }
 
+public struct FolderSize: Sendable {
+    public let bytes: Int
+    public let incomplete: Bool
+
+    public static func calculate(at directory: URL) async throws -> FolderSize {
+        try Task.checkCancellation()
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var incomplete = false
+        guard let items = FileManager.default.enumerator(
+            at: directory, includingPropertiesForKeys: Array(keys),
+            errorHandler: { _, _ in
+                incomplete = true
+                return !Task.isCancelled
+            }
+        ) else { throw CocoaError(.fileReadUnknown) }
+
+        var bytes = 0
+        while let url = items.nextObject() as? URL {
+            try Task.checkCancellation()
+            do {
+                let values = try url.resourceValues(forKeys: keys)
+                guard values.isSymbolicLink != true, values.isRegularFile == true else { continue }
+                guard let size = values.fileSize else {
+                    incomplete = true
+                    continue
+                }
+                let (total, overflow) = bytes.addingReportingOverflow(size)
+                if overflow { throw CocoaError(.fileReadTooLarge) }
+                bytes = total
+            } catch let error as CocoaError where error.code != .fileReadTooLarge {
+                incomplete = true
+            }
+        }
+        try Task.checkCancellation()
+        return FolderSize(bytes: bytes, incomplete: incomplete)
+    }
+}
+
 public enum FileAction: Sendable {
     case copy(URL), move(URL), rename(String), create(URL, String), trash
 

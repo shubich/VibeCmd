@@ -5,6 +5,7 @@ struct Properties: View {
     let entry: Entry
     @Environment(\.dismiss) private var dismiss
     @State private var details: Details?
+    @State private var folderSize: FolderSize?
     @State private var media: MediaInfo?
     @State private var readingMedia = false
     @State private var failure: String?
@@ -55,7 +56,13 @@ struct Properties: View {
                 failure = error.localizedDescription
                 return
             }
-            guard !entry.folder, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
+            if entry.folder {
+                do { folderSize = try await FolderSize.calculate(at: url) }
+                catch is CancellationError { return }
+                catch { failure = "Не удалось подсчитать размер: \(error.localizedDescription)" }
+                return
+            }
             readingMedia = true
             defer { readingMedia = false }
             do { media = try await MediaInfo.read(url) }
@@ -68,8 +75,15 @@ struct Properties: View {
             row("Путь", entry.id.path)
             if let details {
                 row("Тип", details.localizedTypeDescription)
-                if !entry.folder, let bytes = details.fileSize {
-                    row("Размер", "\(bytes.formatted()) байт (\(readableSize(bytes)))")
+                if let bytes = entry.folder ? folderSize?.bytes : details.fileSize {
+                    let partial = folderSize?.incomplete == true
+                    row(partial ? "Не менее" : "Размер", "\(bytes.formatted()) байт (\(readableSize(bytes)))")
+                    if partial {
+                        Text("Размер неполный: часть содержимого недоступна.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                } else if entry.folder {
+                    row("Размер", failure == nil ? "Подсчёт…" : "Недоступен")
                 }
                 row("Создан", details.creationDate?.formatted())
                 row("Изменён", details.contentModificationDate?.formatted())
