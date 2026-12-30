@@ -22,16 +22,12 @@ struct Browser: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Фильтр", text: $model.search).textFieldStyle(.plain)
-                    .onChange(of: model.search) {
-                        model.selection.formIntersection(model.visible.map(\.id))
-                    }
                 if !model.search.isEmpty {
                     Button("Очистить", systemImage: "xmark.circle.fill") { model.search = "" }.labelStyle(.iconOnly)
                 }
                 ForEach(Order.allCases, id: \.self) { order in
                     Button {
-                        if order == model.order { model.ascending.toggle() }
-                        else { model.order = order; model.ascending = order == .name }
+                        model.sort(by: order)
                     } label: {
                         HStack(spacing: 2) {
                             Text(order.rawValue)
@@ -127,6 +123,22 @@ struct Browser: View {
         if model.location.path != "/" { model.load(model.location.deletingLastPathComponent()) }
     }
 
+    @ViewBuilder
+    private func menu(for entry: Entry) -> some View {
+        Button("Открыть") { activate(); open(entry) }
+        Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) }
+        Divider()
+        ForEach([Command.rename, .preview, .copy, .move, .trash]) { action in
+            Button(action.rawValue, systemImage: action.icon) {
+                activate()
+                if !model.selection.contains(entry.id) || action == .rename || action == .preview {
+                    model.selection = [entry.id]
+                }
+                perform(action)
+            }
+        }
+    }
+
     private func contents(_ items: [Entry], columns: Int) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -134,7 +146,6 @@ struct Browser: View {
                                          count: model.grid ? columns : 1), spacing: model.grid ? 6 : 1) {
                     ForEach(items) { entry in
                         cell(entry)
-                            .onTapGesture(count: 2) { activate(); model.selection = [entry.id]; open(entry) }
                             .onTapGesture {
                                 activate()
                                 let flags = NSEvent.modifierFlags
@@ -148,20 +159,12 @@ struct Browser: View {
                                     anchor = entry.id
                                 }
                             }
-                            .contextMenu {
-                                Button("Открыть") { activate(); open(entry) }
-                                Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) }
-                                Divider()
-                                ForEach([Command.rename, .preview, .copy, .move, .trash]) { action in
-                                    Button(action.rawValue, systemImage: action.icon) {
-                                        activate()
-                                        if !model.selection.contains(entry.id) || action == .rename || action == .preview {
-                                            model.selection = [entry.id]
-                                        }
-                                        perform(action)
-                                    }
-                                }
-                            }
+                            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                                activate()
+                                model.selection = [entry.id]
+                                open(entry)
+                            })
+                            .contextMenu { menu(for: entry) }
                     }
                 }.padding(6)
             }
@@ -201,7 +204,7 @@ struct Browser: View {
         let selected = model.selection.contains(entry.id)
         let layout = model.grid ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: 8))
         return layout {
-            Thumbnail(entry: entry, grid: model.grid)
+            Thumbnail(entry: entry, grid: model.grid).id(model.grid)
             Text(entry.name).lineLimit(model.grid ? 2 : 1).truncationMode(.middle)
                 .multilineTextAlignment(model.grid ? .center : .leading)
                 .frame(maxWidth: .infinity, alignment: model.grid ? .center : .leading)
@@ -229,10 +232,15 @@ private struct Thumbnail: View {
     @Environment(\.displayScale) private var scale
 
     var body: some View {
-        Image(nsImage: image ?? NSWorkspace.shared.icon(forFile: entry.id.path))
+        (image.map { Image(nsImage: $0) } ?? Image(systemName: entry.folder ? "folder.fill" : "doc"))
             .resizable().scaledToFit().frame(width: grid ? 76 : 18, height: grid ? 76 : 18)
-            .task(id: grid ? entry : nil) {
+            .task(id: entry) {
                 image = nil
+                let icon = await Task.detached(priority: .utility) { [entry] in
+                    NSWorkspace.shared.icon(forFile: entry.id.path)
+                }.value
+                guard !Task.isCancelled else { return }
+                image = icon
                 guard grid, !entry.folder else { return }
                 let request = QLThumbnailGenerator.Request(fileAt: entry.id, size: CGSize(width: 76, height: 76),
                                                            scale: scale, representationTypes: .thumbnail)

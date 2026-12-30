@@ -8,15 +8,22 @@ enum Order: String, CaseIterable {
 @MainActor @Observable
 final class Pane {
     var location: URL
-    var entries: [Entry] = []
+    private(set) var entries: [Entry] = []
+    private var byURL: [URL: Entry] = [:]
+    private(set) var visible: [Entry] = []
     var selection = Set<URL>()
     var grid: Bool
     var hidden = false
     var loading = false
     var error: String?
-    var search = ""
-    var order = Order.name
-    var ascending = true
+    var search = "" {
+        didSet {
+            filter()
+            if !selection.isEmpty { selection.formIntersection(visible.map(\.id)) }
+        }
+    }
+    private(set) var order = Order.name
+    private(set) var ascending = true
     var back: [URL] = []
     var forward: [URL] = []
     private var request = UUID()
@@ -28,20 +35,33 @@ final class Pane {
         self.grid = grid
     }
 
-    var visible: [Entry] {
-        entries.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
-            .sorted { a, b in
-                if a.folder != b.folder { return a.folder }
-                let (lhs, rhs) = ascending ? (a, b) : (b, a)
-                if order == .size, lhs.size != rhs.size { return (lhs.size ?? -1) < (rhs.size ?? -1) }
-                if order == .date, lhs.modified != rhs.modified {
-                    return (lhs.modified ?? .distantPast) < (rhs.modified ?? .distantPast)
-                }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
+    func sort(by field: Order) {
+        ascending = order == field ? !ascending : field == .name
+        order = field
+        entries = Self.sorted(entries, by: order, ascending: ascending)
+        filter()
     }
 
-    var selected: [Entry] { entries.filter { selection.contains($0.id) } }
+    private func filter() {
+        visible = search.isEmpty ? entries : entries.filter { $0.name.localizedCaseInsensitiveContains(search) }
+    }
+
+    nonisolated private static func sorted(_ entries: [Entry], by order: Order, ascending: Bool) -> [Entry] {
+        entries.sorted { a, b in
+            if a.folder != b.folder { return a.folder }
+            let (lhs, rhs) = ascending ? (a, b) : (b, a)
+            if order == .size, lhs.size != rhs.size { return (lhs.size ?? -1) < (rhs.size ?? -1) }
+            if order == .date, lhs.modified != rhs.modified {
+                return (lhs.modified ?? .distantPast) < (rhs.modified ?? .distantPast)
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    var selected: [Entry] {
+        if selection.count <= 1 { return selection.compactMap { byURL[$0] } }
+        return entries.filter { selection.contains($0.id) }
+    }
 
     enum Direction { case normal, previous, next }
 
@@ -51,13 +71,17 @@ final class Pane {
         request = token
         loading = true
         error = nil
+        let field = order
+        let directionAscending = ascending
         let read = Task.detached(priority: .userInitiated) { [hidden] in
-            try Entry.read(url, hidden: hidden)
+            let items = try Entry.read(url, hidden: hidden)
+            return (Self.sorted(items, by: field, ascending: directionAscending),
+                    Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
         }
         Task {
             defer { if request == token { loading = false } }
             do {
-                let result = try await read.value
+                let (result, index) = try await read.value
                 guard token == request else { return }
                 if url != location {
                     switch direction {
@@ -70,12 +94,17 @@ final class Pane {
                     search = ""
                     selection.removeAll()
                 }
-                entries = result
-                selection.formIntersection(result.map(\.id))
+                byURL = index
+                entries = field == order && directionAscending == ascending
+                    ? result : Self.sorted(result, by: order, ascending: ascending)
+                filter()
+                selection.formIntersection(index.keys)
             } catch {
                 guard token == request else { return }
                 if url == location {
                     entries = []
+                    visible = []
+                    byURL = [:]
                     selection.removeAll()
                 }
                 self.error = "\(url.path): \(error.localizedDescription)"
