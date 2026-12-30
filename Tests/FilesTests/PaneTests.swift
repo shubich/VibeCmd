@@ -3,6 +3,18 @@ import Files
 @testable import VibeCmd
 
 final class PaneTests: XCTestCase {
+    func testMarqueeSelectsIntersectingTilesNotAnIndexRange() {
+        let ids = (0..<6).map { URL(fileURLWithPath: "/tile\($0)") }
+        let layout = FileFrames(frames: Dictionary(uniqueKeysWithValues: ids.enumerated().map { index, id in
+            (id, CGRect(x: (index % 3) * 100, y: (index / 3) * 100, width: 90, height: 90))
+        }))
+        XCTAssertNil(layout.item(at: CGPoint(x: 95, y: 50)))
+        XCTAssertNil(layout.item(at: CGPoint(x: 5, y: 250)))
+        XCTAssertEqual(layout.item(at: CGPoint(x: 110, y: 120)), ids[4])
+        XCTAssertEqual(layout.intersecting(CGRect(x: 95, y: 60, width: 20, height: 50)), [ids[1], ids[4]])
+        XCTAssertEqual(layout.intersecting(CGRect(x: 80, y: 80, width: 30, height: 30)), [ids[0], ids[1], ids[3], ids[4]])
+    }
+
     @MainActor
     func testArchiveHistoryIsReadOnlyAndDoesNotReplaceStartupDirectory() async throws {
         let key = UUID().uuidString
@@ -72,5 +84,9 @@ final class PaneTests: XCTestCase {
         XCTAssertEqual(pane.selection, Set(ids[1...2]))
         XCTAssertEqual(pane.moveCursor(by: -2, extending: true), ids[0])
         XCTAssertEqual(pane.selection, Set(ids[0...1]))
+        pane.replaceSelection([])
+        XCTAssertTrue(pane.selection.isEmpty)
+        XCTAssertEqual(pane.moveCursor(by: 1, extending: true), ids[0])
+        XCTAssertEqual(pane.selection, [ids[0]])
     }
 }

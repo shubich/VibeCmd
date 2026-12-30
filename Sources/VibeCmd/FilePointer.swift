@@ -1,14 +1,38 @@
 import SwiftUI
+import Files
 
-// Capture modifiers at mouse-down and select before AppKit starts tracking the menu.
+struct FileBounds: PreferenceKey {
+    static let defaultValue: [URL: Anchor<CGRect>] = [:]
+
+    static func reduce(value: inout [URL: Anchor<CGRect>], nextValue: () -> [URL: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+struct FileFrames {
+    let frames: [URL: CGRect]
+
+    func item(at point: CGPoint) -> URL? {
+        frames.first { $0.value.contains(point) }?.key
+    }
+
+    func intersecting(_ rect: CGRect) -> Set<URL> {
+        Set(frames.compactMap { id, frame in frame.intersects(rect) ? id : nil })
+    }
+}
+
 struct FilePointer: NSViewRepresentable {
-    let select: (NSEvent.ModifierFlags) -> Void
-    let open: () -> Void
-    let context: () -> NSMenu
-    let drag: (Int, Int) -> Void
-    let grid: Bool
+    let layout: FileFrames
+    let model: Pane
+    let activate: () -> Void
+    let open: (Entry) -> Void
+    let menu: (Entry) -> NSMenu
 
     func makeNSView(context: Context) -> Surface { Surface() }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Surface, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
 
     func updateNSView(_ view: Surface, context: Context) {
         view.pointer = self
@@ -18,30 +42,67 @@ struct FilePointer: NSViewRepresentable {
     final class Surface: NSView {
         var pointer: FilePointer?
         var enabled = true
+        private var origin: CGPoint?
+        private var baseline = Set<URL>()
+        private let marquee: NSView = {
+            let box = NSView()
+            box.wantsLayer = true
+            box.layer?.borderWidth = 1
+            box.layer?.borderColor = NSColor.controlAccentColor.cgColor
+            box.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            return box
+        }()
+
         override var isFlipped: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func mouseDown(with event: NSEvent) {
-            guard enabled else { return }
+            guard enabled, let pointer else { return }
             if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
-            if event.clickCount == 2 && event.modifierFlags.intersection([.command, .shift]).isEmpty {
-                pointer?.open()
-            } else {
-                pointer?.select(event.modifierFlags)
+            pointer.activate()
+            let point = convert(event.locationInWindow, from: nil)
+            origin = point
+            let flags = event.modifierFlags
+            baseline = flags.contains(.command) ? pointer.model.selection : []
+            guard let id = pointer.layout.item(at: point) else {
+                pointer.model.replaceSelection([])
+                return
+            }
+            pointer.model.select(id, extending: flags.contains(.shift), toggling: flags.contains(.command))
+            if event.clickCount == 2 && flags.intersection([.command, .shift]).isEmpty,
+               let entry = pointer.model.entry(for: id) {
+                origin = nil
+                pointer.open(entry)
             }
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard enabled, let pointer else { return }
+            guard enabled, let pointer, let origin else { return }
             let point = convert(event.locationInWindow, from: nil)
-            let column = pointer.grid ? Int(floor(point.x / (bounds.width + 6))) : 0
-            let row = Int(floor(point.y / (bounds.height + (pointer.grid ? 6 : 1))))
-            pointer.drag(column, row)
+            let dx = abs(point.x - origin.x), dy = abs(point.y - origin.y)
+            guard marquee.superview != nil || max(dx, dy) >= 3 else { return }
+            let rect = CGRect(x: min(point.x, origin.x), y: min(point.y, origin.y),
+                              width: max(1, dx), height: max(1, dy))
+            if marquee.superview == nil { addSubview(marquee) }
+            marquee.frame = rect.intersection(bounds)
+            pointer.model.replaceSelection(baseline.union(pointer.layout.intersecting(rect)))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            origin = nil
+            baseline.removeAll()
+            marquee.removeFromSuperview()
         }
 
         override func rightMouseDown(with event: NSEvent) {
-            guard enabled, let menu = pointer?.context() else { return }
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            guard enabled, let pointer else { return }
+            let point = convert(event.locationInWindow, from: nil)
+            guard let id = pointer.layout.item(at: point), let entry = pointer.model.entry(for: id) else {
+                pointer.activate()
+                pointer.model.replaceSelection([])
+                return
+            }
+            NSMenu.popUpContextMenu(pointer.menu(entry), with: event, for: self)
         }
     }
 }

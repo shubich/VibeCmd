@@ -88,6 +88,15 @@ final class Pane {
         if !selection.contains(id) { select(id) }
     }
 
+    func entry(for id: URL) -> Entry? { byURL[id] }
+
+    func replaceSelection(_ ids: Set<URL>) {
+        guard selection != ids || ids.isEmpty else { return }
+        selection = ids
+        anchor = ids.isEmpty ? nil : visible.first { ids.contains($0.id) }?.id
+        cursor = anchor
+    }
+
     func moveCursor(by delta: Int, extending: Bool) -> URL? {
         guard !visible.isEmpty else { return nil }
         let current = visible.firstIndex { $0.id == cursor }

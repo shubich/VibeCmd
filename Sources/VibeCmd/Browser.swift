@@ -54,7 +54,8 @@ struct Browser: View {
                 }.padding(10)
             }
             GeometryReader { geometry in
-                contents(model.visible, columns: max(1, Int((geometry.size.width - 16) / 112)))
+                contents(model.visible, columns: max(1, Int((geometry.size.width - 16) / 112)),
+                         height: geometry.size.height)
             }
             Divider()
             HStack {
@@ -171,32 +172,23 @@ struct Browser: View {
         return menu
     }
 
-    private func pointer(_ entry: Entry, items: [Entry], columns: Int) -> FilePointer {
-        FilePointer(select: { flags in
-            activate()
-            model.select(entry.id, extending: flags.contains(.shift), toggling: flags.contains(.command))
-        }, open: {
-            activate()
-            model.select(entry.id)
-            open(entry)
-        }, context: { menu(for: entry) }, drag: { dx, dy in
-            guard let start = items.firstIndex(of: entry) else { return }
-            let width = model.grid ? columns : 1
-            let column = min(width - 1, max(0, start % width + dx))
-            let index = min(items.count - 1, max(0, (start / width + dy) * width + column))
-            model.select(items[index].id, extending: true)
-        }, grid: model.grid)
-    }
-
-    private func contents(_ items: [Entry], columns: Int) -> some View {
+    private func contents(_ items: [Entry], columns: Int, height: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6),
                                          count: model.grid ? columns : 1), spacing: model.grid ? 6 : 1) {
                     ForEach(items) { entry in
-                        cell(entry).overlay { pointer(entry, items: items, columns: columns) }
+                        cell(entry).anchorPreference(key: FileBounds.self, value: .bounds) { [entry.id: $0] }
                     }
-                }.padding(Columns.outerInset)
+                }
+                .padding(Columns.outerInset)
+                .frame(maxWidth: .infinity, minHeight: height, alignment: .top)
+                .overlayPreferenceValue(FileBounds.self) { anchors in
+                    GeometryReader { geometry in
+                        FilePointer(layout: FileFrames(frames: anchors.mapValues { geometry[$0] }),
+                                    model: model, activate: activate, open: open, menu: menu)
+                    }
+                }
             }
             .id(model.location)
             .overlay {
@@ -214,7 +206,7 @@ struct Browser: View {
                 case .delete, .deleteForward, "\u{8}":
                     if !model.readOnly && !model.selection.isEmpty && key.phase == .down { perform(.trash) }
                 case .upArrow where key.modifiers.contains(.command): up()
-                case "a" where key.modifiers.contains(.command): model.selection = Set(items.map(\.id))
+                case "a" where key.modifiers.contains(.command): model.replaceSelection(Set(items.map(\.id)))
                 case .upArrow, .downArrow, .leftArrow, .rightArrow:
                     guard !items.isEmpty else { return .handled }
                     let step = model.grid ? columns : 1
