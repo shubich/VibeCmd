@@ -23,10 +23,11 @@ struct Properties: View {
             Label("Свойства", systemImage: "info.circle").font(.title2.bold())
             Text(entry.name).font(.headline).textSelection(.enabled)
             Divider()
-            ViewThatFits(in: .vertical) {
-                fields.fixedSize(horizontal: false, vertical: true)
-                ScrollView { fields }
-            }.frame(maxHeight: 440)
+            ScrollView {
+                fields.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(minHeight: 360, idealHeight: 420, maxHeight: 440)
             if let failure { Text(failure).foregroundStyle(.red) }
             else if details == nil || readingMedia { ProgressView().controlSize(.small) }
             HStack {
