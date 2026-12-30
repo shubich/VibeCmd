@@ -5,11 +5,10 @@ import Files
 @main
 struct VibeCmd: App {
     @State private var deviceCatalog = DeviceCatalog()
-    @State private var deviceDestination: URL?
 
     var body: some Scene {
         Window("VibeCmd", id: "main") {
-            Commander(deviceCatalog: deviceCatalog, deviceDestination: $deviceDestination)
+            Commander(deviceCatalog: deviceCatalog)
                 .frame(minWidth: 860, minHeight: 470)
         }
         .defaultSize(width: 1150, height: 700)
@@ -30,11 +29,6 @@ struct VibeCmd: App {
 
         WindowGroup("Свойства", id: "properties", for: Entry.self) { $entry in
             if let entry { Properties(entry: entry) }
-        }
-        .windowResizability(.contentSize)
-
-        Window("Фото и видео с устройства", id: "device-media") {
-            DeviceMediaView(destination: deviceDestination, catalog: deviceCatalog)
         }
         .windowResizability(.contentSize)
 
@@ -72,10 +66,11 @@ enum Command: String, CaseIterable, Identifiable {
 @MainActor
 struct Commander: View {
     let deviceCatalog: DeviceCatalog
-    @Binding var deviceDestination: URL?
     @State private var left = Pane("left", grid: false)
     @State private var right = Pane("right", grid: true)
     @State private var rightActive = false
+    @State private var deviceSide: Bool?
+    @State private var deviceSelection: Set<ObjectIdentifier> = []
     @State private var prompt: Command?
     @State private var input = ""
     @State private var preview: URL?
@@ -86,6 +81,10 @@ struct Commander: View {
 
     private var active: Pane { rightActive ? right : left }
     private var other: Pane { rightActive ? left : right }
+    private var deviceActive: Bool { deviceSide == rightActive }
+    private var selectedDeviceFiles: [DeviceFile] {
+        deviceCatalog.files.filter { deviceSelection.contains($0.id) }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -117,20 +116,22 @@ struct Commander: View {
                 Button("Свойства", systemImage: "info.circle") {
                     if let entry = active.selected.first { openWindow(id: "properties", value: entry) }
                 }
-                    .keyboardShortcut("i").disabled(active.readOnly || active.selection.count != 1)
+                    .keyboardShortcut("i").disabled(deviceSide == rightActive || active.readOnly || active.selection.count != 1)
                 Button(Command.archive.rawValue, systemImage: Command.archive.icon) { perform(.archive) }
                     .keyboardShortcut("k", modifiers: [.command, .shift]).disabled(!available(.archive))
-                Button("Перейти к папке", systemImage: "folder") { perform(.path) }.keyboardShortcut("g", modifiers: [.command, .shift])
+                Button("Перейти к папке", systemImage: "folder") { perform(.path) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift]).disabled(!available(.path))
                 Button("Подключиться к SMB", systemImage: "network") { perform(.server) }.keyboardShortcut("k")
                 Toggle(isOn: Binding(get: { active.hidden }, set: { active.hidden = $0; active.load() })) {
                     Label("Скрытые файлы", systemImage: "eye.slash")
-                }.keyboardShortcut(".", modifiers: [.command, .shift])
+                }.keyboardShortcut(".", modifiers: [.command, .shift]).disabled(deviceSide == rightActive)
             }
         }
         .disabled(busy)
         .overlay { if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
+        .onExitCommand { if deviceActive { deviceSelection.removeAll() } }
         .quickLookPreview($preview)
-        .sheet(item: $prompt, onDismiss: { focus = rightActive }) { action in
+        .sheet(item: $prompt, onDismiss: { activate(rightActive) }) { action in
             if action == .extract, let source = active.selectedArchive {
                 ExtractionDialog(source: source) { target, password in
                     prompt = nil
@@ -148,7 +149,12 @@ struct Commander: View {
         .alert("Не удалось выполнить операцию", isPresented: Binding(
             get: { failure != nil }, set: { if !$0 { failure = nil } }
         )) { Button("Закрыть") {} } message: { Text(failure ?? "") }
-        .onAppear { refresh(); focus = false }
+        .onAppear {
+            refresh()
+            focus = deviceSide == rightActive ? nil : rightActive
+            if deviceSide != nil { deviceCatalog.show() }
+        }
+        .onDisappear { if deviceSide != nil { deviceCatalog.hide() } }
         .onChange(of: deviceCatalog.copyDestination) { previous, current in
             guard let previous, current == nil else { return }
             for pane in [left, right] where !pane.readOnly && pane.location.standardizedFileURL.path == previous.standardizedFileURL.path {
@@ -161,9 +167,12 @@ struct Commander: View {
     }
 
     private func pane(_ model: Pane, rightSide: Bool) -> some View {
-        Browser(model: model, active: rightActive == rightSide, focus: $focus, side: rightSide,
-                activate: { rightActive = rightSide; focus = rightSide },
-                swap: { rightActive.toggle(); focus = rightActive },
+        let media = deviceSide == rightSide
+            ? DeviceMediaView(catalog: deviceCatalog, selection: $deviceSelection, activate: { activate(rightSide) })
+            : nil
+        return Browser(model: model, active: rightActive == rightSide, focus: $focus, side: rightSide,
+                activate: { activate(rightSide) },
+                swap: { activate(!rightSide) },
                 open: { entry in
                     if entry.folder { model.load(entry.id) }
                     else if model.readOnly { model.error = "В архиве доступен только просмотр списка файлов." }
@@ -173,21 +182,40 @@ struct Commander: View {
                     else if !NSWorkspace.shared.open(entry.id) { failure = "Не удалось открыть \(entry.name)" }
                 }, properties: { openWindow(id: "properties", value: $0) }, perform: perform,
                 showDeviceMedia: {
-                    rightActive = rightSide
-                    deviceDestination = other.readOnly ? nil : other.location
-                    openWindow(id: "device-media")
+                    let wasHidden = deviceSide == nil
+                    if deviceSide != rightSide { deviceSelection.removeAll() }
+                    deviceSide = rightSide
+                    activate(rightSide)
+                    if wasHidden { deviceCatalog.show() }
+                }, deviceMedia: media, hideDeviceMedia: {
+                    guard deviceSide == rightSide else { return }
+                    deviceSide = nil
+                    deviceSelection.removeAll()
+                    deviceCatalog.hide()
+                    activate(rightSide)
                 })
             .frame(minWidth: 415, maxWidth: .infinity)
+    }
+
+    private func activate(_ rightSide: Bool) {
+        rightActive = rightSide
+        // The native device table takes focus on mouse-down; clearing it here can consume the first click.
+        if deviceSide != rightSide { focus = rightSide }
     }
 
     private func refresh() { left.load(); right.load() }
 
     private func available(_ action: Command) -> Bool {
+        if deviceActive {
+            return action == .server ||
+                (action == .copy && deviceCatalog.copyDestination == nil && !selectedDeviceFiles.isEmpty)
+        }
         if active.readOnly && action != .path && action != .server { return false }
         return switch action {
         case .rename, .preview: active.selection.count == 1
         case .edit: active.selection.count == 1 && active.selected.first?.folder == false
-        case .copy, .move: !other.readOnly && !active.selection.isEmpty && active.location != other.location
+        case .copy: !active.selected.isEmpty
+        case .move: deviceSide == nil && !other.readOnly && !active.selection.isEmpty && active.location != other.location
         case .trash, .archive: !active.selection.isEmpty
         case .extract: active.selectedArchive != nil
         default: true
@@ -197,6 +225,7 @@ struct Commander: View {
     private func perform(_ action: Command) {
         guard !busy, available(action) else { NSSound.beep(); return }
         switch action {
+        case .copy: copy(); return
         case .preview:
             if let url = active.selectedArchive {
                 active.load(url, archive: url)
@@ -222,10 +251,70 @@ struct Commander: View {
         prompt = action
     }
 
+    private func copy() {
+        let fromDevice = deviceActive
+        let items = fromDevice ? selectedDeviceFiles : []
+        let entries = fromDevice ? [] : active.selected
+        let names = fromDevice ? items.map(\.name) : entries.map(\.name)
+        let otherIsFolder = (fromDevice || deviceSide == nil) && !other.readOnly
+        let panel = NSOpenPanel()
+        panel.title = "Куда скопировать файлы?"
+        if names.count == 1, let name = names.first {
+            panel.message = "Будет скопировано: \(name)"
+        } else {
+            panel.message = "Выбрано объектов: \(names.count)"
+            let summary = NSHostingView(rootView: ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(names.indices, id: \.self) { index in
+                        Text(verbatim: names[index])
+                            .lineLimit(1).truncationMode(.middle)
+                            .help(names[index])
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            })
+            summary.frame.size = NSSize(width: 400, height: CGFloat(min(names.count, 5)) * 22 + 12)
+            panel.accessoryView = summary
+            panel.isAccessoryViewDisclosed = true
+        }
+        panel.prompt = "Копировать сюда"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = otherIsFolder ? other.location : (fromDevice ? nil : active.location)
+        guard panel.runModal() == .OK else { return }
+        guard let directory = panel.url else {
+            failure = "Не удалось определить выбранную папку."
+            return
+        }
+        if fromDevice {
+            guard Set(items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
+                failure = "Выбранные файлы больше недоступны."
+                return
+            }
+            Task {
+                do {
+                    let result = try await deviceCatalog.copy(items, to: directory)
+                    deviceSelection.subtract(result.copied)
+                    if !result.failures.isEmpty {
+                        let shown = result.failures.prefix(5).joined(separator: "\n")
+                        let remaining = result.failures.count - min(5, result.failures.count)
+                        let more = remaining > 0 ? "\nЕщё не скопировано: \(remaining)." : ""
+                        failure = "Скопировано: \(result.copied.count) из \(items.count).\n\n\(shown)\(more)"
+                    }
+                } catch { failure = error.localizedDescription }
+            }
+        } else {
+            let urls = entries.map(\.id)
+            execute { try FileAction.copy(directory).run(urls) }
+        }
+    }
+
     private func dialog(_ action: Command) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             Label(action.rawValue, systemImage: action.icon).font(.title2.bold())
-            if [.copy, .move, .trash].contains(action) {
+            if [.move, .trash].contains(action) {
                 Text(active.selection.count == 1 ? active.selected.first?.name ?? "" : "Выбрано объектов: \(active.selection.count)")
                 if action != .trash {
                     Text("Куда: \(other.location.path)").foregroundStyle(.secondary)
@@ -250,7 +339,6 @@ struct Commander: View {
         switch command {
         case .create: operation = .create(active.location, input)
         case .rename: operation = .rename(input)
-        case .copy: operation = .copy(other.location)
         case .move: operation = .move(other.location)
         case .trash: operation = .trash
         case .path:
@@ -265,7 +353,7 @@ struct Commander: View {
                 return
             }
             return
-        case .preview, .edit, .archive, .extract: return
+        case .copy, .preview, .edit, .archive, .extract: return
         }
         let urls = active.selected.map(\.id)
         execute { try operation.run(urls) }

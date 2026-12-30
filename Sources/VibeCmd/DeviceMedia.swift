@@ -9,6 +9,11 @@ struct DeviceFile: Identifiable {
     var name: String { file.name ?? file.originalFilename ?? "Без имени" }
 }
 
+struct DeviceCopyResult {
+    var copied: Set<ObjectIdentifier> = []
+    var failures: [String] = []
+}
+
 @MainActor @Observable
 final class DeviceCatalog: NSObject {
     private let browser = ICDeviceBrowser()
@@ -21,7 +26,6 @@ final class DeviceCatalog: NSObject {
     private(set) var restricted = false
     private(set) var failure: String?
     private(set) var copyDestination: URL?
-    var copyFailure: String?
 
     func show() {
         visible = true
@@ -155,7 +159,7 @@ final class DeviceCatalog: NSObject {
     func cameraDevice(_ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?, for item: ICCameraItem, error: Error?) {}
     func cameraDevice(_ camera: ICCameraDevice, didReceiveMetadata metadata: [AnyHashable: Any]?, for item: ICCameraItem, error: Error?) {}
 
-    func copy(_ items: [DeviceFile], to directory: URL) async throws {
+    func copy(_ items: [DeviceFile], to directory: URL) async throws -> DeviceCopyResult {
         guard copyDestination == nil else { throw CocoaError(.fileWriteUnknown) }
         guard let camera = current else { throw CocoaError(.fileReadNoSuchFile) }
         copyDestination = directory
@@ -171,23 +175,95 @@ final class DeviceCatalog: NSObject {
             do { try manager.removeItem(at: staging) }
             catch { Logger(subsystem: "local.vibecmd.app", category: "DeviceMedia").error("Import cleanup: \(error.localizedDescription)") }
         }
+        var result = DeviceCopyResult()
         for item in items {
-            guard current === camera, !restricted else { throw CocoaError(.fileReadNoPermission) }
-            let filename: String = try await withCheckedThrowingContinuation { continuation in
-                _ = item.file.requestDownload(options: [
-                    .downloadsDirectoryURL: staging,
+            do {
+                try checkAccess(to: camera)
+                let work = staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let download = work.appendingPathComponent("download", isDirectory: true)
+                try manager.createDirectory(at: download, withIntermediateDirectories: true)
+                let file = try await downloadFile(item.file, from: camera, work: work, download: download)
+                try FileAction.move(directory).run([file])
+                result.copied.insert(item.id)
+            } catch {
+                result.failures.append("\(item.name): \(error.localizedDescription)")
+            }
+        }
+        return result
+    }
+
+    private func downloadFile(_ file: ICCameraFile, from camera: ICCameraDevice, work: URL, download: URL) async throws -> URL {
+        let filename: String
+        do {
+            filename = try await withCheckedThrowingContinuation { continuation in
+                _ = file.requestDownload(options: [
+                    .downloadsDirectoryURL: download,
                     .overwrite: false,
                     .deleteAfterSuccessfulDownload: false
-                ]) { filename, error in
+                ]) { name, error in
                     if let error { continuation.resume(throwing: error) }
-                    else if let filename { continuation.resume(returning: filename) }
+                    else if let name { continuation.resume(returning: name) }
                     else { continuation.resume(throwing: CocoaError(.fileReadUnknown)) }
                 }
             }
-            guard !["", ".", ".."].contains(filename), !filename.contains("/"), !filename.contains("\0") else {
-                throw CocoaError(.fileWriteInvalidFileName)
+        } catch where (error as? ICReturn)?.code == .downloadFailed {
+            let detail: String
+            do {
+                guard file.fileSize > 0, let name = file.name ?? file.originalFilename else { throw error }
+                let output = try fileURL(name, in: work)
+                try await readFile(file, from: camera, to: output)
+                return output
+            } catch { detail = error.localizedDescription }
+            throw DeviceReadFailure(detail: detail)
+        }
+        return try fileURL(filename, in: download)
+    }
+
+    private func fileURL(_ name: String, in directory: URL) throws -> URL {
+        guard !["", ".", ".."].contains(name), !name.contains("/"), !name.contains("\0") else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        return directory.appendingPathComponent(name, isDirectory: false)
+    }
+
+    private func checkAccess(to camera: ICCameraDevice) throws {
+        guard current === camera, !restricted else { throw CocoaError(.fileReadNoPermission) }
+    }
+
+    private func readFile(_ file: ICCameraFile, from camera: ICCameraDevice, to output: URL) async throws {
+        try Data().write(to: output, options: .withoutOverwriting)
+        let handle = try FileHandle(forWritingTo: output)
+        var closed = false
+        defer {
+            if !closed {
+                do { try handle.close() }
+                catch { Logger(subsystem: "local.vibecmd.app", category: "DeviceMedia").error("Import file close: \(error.localizedDescription)") }
             }
-            try FileAction.move(directory).run([staging.appendingPathComponent(filename, isDirectory: false)])
+        }
+        let size = file.fileSize
+        var offset: Int64 = 0
+        while offset < size {
+            try checkAccess(to: camera)
+            let length = min(1024 * 1024, size - offset)
+            let data: Data = try await withCheckedThrowingContinuation { continuation in
+                file.requestReadData(atOffset: offset, length: length) { data, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else if let data { continuation.resume(returning: data) }
+                    else { continuation.resume(throwing: CocoaError(.fileReadUnknown)) }
+                }
+            }
+            guard !data.isEmpty, data.count <= length else { throw CocoaError(.fileReadCorruptFile) }
+            try handle.write(contentsOf: data)
+            offset += Int64(data.count)
+        }
+        try handle.close()
+        closed = true
+    }
+
+    private struct DeviceReadFailure: LocalizedError {
+        let detail: String
+        var errorDescription: String? {
+            "iPhone не отдал файл по USB (−9934). \(detail) Проверьте, что iPhone разблокирован и оригинал загружен на устройство."
         }
     }
 }
@@ -201,19 +277,20 @@ extension DeviceCatalog: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {}
 
 @MainActor
 struct DeviceMediaView: View {
-    let destination: URL?
     let catalog: DeviceCatalog
-    @Environment(\.dismissWindow) private var dismissWindow
-    @State private var selection: Set<ObjectIdentifier> = []
+    @Binding var selection: Set<ObjectIdentifier>
+    let activate: () -> Void
     @State private var thumbnail: NSImage?
     @State private var previewMessage = ""
 
     private var copying: Bool { catalog.copyDestination != nil }
-    private var selected: [DeviceFile] { catalog.files.filter { selection.contains($0.id) } }
-    private var preview: DeviceFile? { selection.count == 1 ? selected.first : nil }
+    private var preview: DeviceFile? {
+        guard selection.count == 1, let id = selection.first else { return nil }
+        return catalog.files.first { $0.id == id }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             Menu(catalog.current?.name ?? "Выбрать устройство") {
                 ForEach(catalog.devices, id: \.self) { camera in
                     Button(camera.name ?? "Камера") { catalog.open(camera) }
@@ -221,25 +298,12 @@ struct DeviceMediaView: View {
             }.disabled(catalog.devices.isEmpty || copying)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HStack {
-                Text(destination.map { "По умолчанию: \($0.path)" } ?? "Папку можно выбрать при копировании.")
-                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                if copying { ProgressView().controlSize(.small) }
-                Button("Закрыть") { dismissWindow(id: "device-media") }.keyboardShortcut(.cancelAction)
-                Button("Копировать…") { chooseDestination() }.disabled(selected.isEmpty || copying)
-            }
+            if copying { ProgressView("Копирование…").controlSize(.small) }
         }
-        .padding(20)
-        .frame(width: 740, height: 480)
-        .onAppear { catalog.show() }
-        .onDisappear { catalog.hide() }
+        .padding(10)
         .onChange(of: catalog.current) { selection = [] }
         .onChange(of: catalog.restricted) { if catalog.restricted { selection = [] } }
         .task(id: preview?.id) { await loadThumbnail(preview) }
-        .alert("Не удалось скопировать", isPresented: Binding(
-            get: { catalog.copyFailure != nil }, set: { if !$0 { catalog.copyFailure = nil } }
-        )) { Button("Закрыть") {} } message: { Text(catalog.copyFailure ?? "") }
     }
 
     @ViewBuilder private var content: some View {
@@ -254,9 +318,12 @@ struct DeviceMediaView: View {
         } else if catalog.files.isEmpty {
             ContentUnavailableView("Нет доступных фото и видео", systemImage: "photo.on.rectangle")
         } else {
-            HStack {
-                Table(catalog.files, selection: $selection) {
-                    TableColumn("Имя", value: \.name)
+            VStack(spacing: 8) {
+                Table(catalog.files, selection: Binding(
+                    get: { selection },
+                    set: { selection = $0; if !$0.isEmpty { activate() } }
+                )) {
+                    TableColumn("Имя", value: \.name).width(min: 100, ideal: 180)
                     TableColumn("Дата") { item in
                         if let date = item.file.creationDate { Text(date, format: .dateTime.day().month().year()) }
                     }.width(95)
@@ -264,14 +331,18 @@ struct DeviceMediaView: View {
                         Text(ByteCountFormatter.string(fromByteCount: item.file.fileSize, countStyle: .file))
                     }.width(85)
                 }
-                Group {
-                    if let thumbnail, preview != nil {
-                        Image(nsImage: thumbnail).resizable().scaledToFit()
-                    } else {
-                        Text(preview == nil ? "Выберите один файл для предпросмотра" : previewMessage)
-                            .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .background(DeviceTableActivation(activate: activate).allowsHitTesting(false))
+                if preview != nil {
+                    Group {
+                        if let thumbnail {
+                            Image(nsImage: thumbnail).resizable().scaledToFit()
+                        } else {
+                            Text(previewMessage).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        }
                     }
-                }.frame(width: 190)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 100)
+                }
             }.disabled(copying)
         }
     }
@@ -287,32 +358,32 @@ struct DeviceMediaView: View {
         thumbnail = data.flatMap(NSImage.init(data:))
         if thumbnail == nil { previewMessage = "Миниатюра недоступна. Скопируйте файл, чтобы открыть его." }
     }
+}
 
-    private func chooseDestination() {
-        let panel = NSOpenPanel()
-        panel.title = "Куда скопировать фото и видео?"
-        panel.prompt = "Копировать сюда"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = destination
-        guard panel.runModal() == .OK else { return }
-        guard let directory = panel.url else {
-            catalog.copyFailure = "Не удалось определить выбранную папку."
-            return
-        }
+private struct DeviceTableActivation: NSViewRepresentable {
+    let activate: () -> Void
 
-        let items = selected
-        guard !items.isEmpty else {
-            catalog.copyFailure = "Выбранные файлы больше недоступны."
-            return
-        }
-        Task {
-            do {
-                try await catalog.copy(items, to: directory)
-                selection = []
-            } catch {
-                catalog.copyFailure = error.localizedDescription
+    func makeNSView(context: Context) -> Surface { Surface() }
+    func updateNSView(_ view: Surface, context: Context) { view.activate = activate }
+
+    final class Surface: NSView {
+        var activate: (() -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            guard window != nil else { return }
+            // Clicking an already selected native table row need not update its selection binding.
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                if let self, let window = self.window, event.window === window,
+                   self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)) {
+                    self.activate?()
+                }
+                return event
             }
         }
     }

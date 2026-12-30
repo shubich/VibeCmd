@@ -14,6 +14,8 @@ struct Browser: View {
     let properties: (Entry) -> Void
     let perform: (Command) -> Void
     let showDeviceMedia: () -> Void
+    let deviceMedia: DeviceMediaView?
+    let hideDeviceMedia: () -> Void
     @State private var volumes: [URL] = []
     private var appearance = FileAppearance()
     private var iconSize: CGFloat { model.grid ? appearance.thumbnailSize : appearance.listHeight - 8 }
@@ -31,6 +33,19 @@ struct Browser: View {
         VStack(spacing: 0) {
             controls
             Divider()
+            if let deviceMedia { deviceMedia }
+            else { fileContents }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .simultaneousGesture(TapGesture().onEnded { if !active { activate() } },
+                             including: deviceMedia == nil ? .all : .subviews)
+        .onAppear { updateVolumes() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in updateVolumes() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in updateVolumes() }
+    }
+
+    private var fileContents: some View {
+        VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Фильтр", text: $model.search).textFieldStyle(.plain)
@@ -72,11 +87,6 @@ struct Browser: View {
                 if model.hidden { Image(systemName: "eye.slash") }
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).frame(height: 28)
         }
-        .background(Color(nsColor: .textBackgroundColor))
-        .simultaneousGesture(TapGesture().onEnded { if !active { activate() } })
-        .onAppear { updateVolumes() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in updateVolumes() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in updateVolumes() }
     }
 
     private func sortButton(_ order: Order, width: CGFloat? = nil) -> some View {
@@ -102,18 +112,34 @@ struct Browser: View {
     private var controls: some View {
         HStack(spacing: 10) {
             Menu {
-                Button("Домой") { model.load(FileManager.default.homeDirectoryForCurrentUser) }
-                Button("Загрузки") { model.load(.downloadsDirectory) }
-                Button("Документы") { model.load(.documentsDirectory) }
+                Button("Домой") { selectFolder(FileManager.default.homeDirectoryForCurrentUser) }
+                Button("Загрузки") { selectFolder(.downloadsDirectory) }
+                Button("Документы") { selectFolder(.documentsDirectory) }
                 Divider()
                 ForEach(volumes, id: \.self) { url in
-                    Button(url.path == "/" ? "Macintosh HD" : url.lastPathComponent) { model.load(url) }
+                    Button(url.path == "/" ? "Macintosh HD" : url.lastPathComponent) { selectFolder(url) }
                 }
-                Button("Все тома") { model.load(URL(fileURLWithPath: "/Volumes")) }
+                Button("Все тома") { selectFolder(URL(fileURLWithPath: "/Volumes")) }
                 Divider()
                 Button("Фото с iPhone / iPad…", systemImage: "iphone", action: showDeviceMedia)
             } label: { Image(systemName: "externaldrive") }
                 .menuStyle(.borderlessButton).fixedSize().help("Папки и диски")
+            if deviceMedia != nil {
+                Button("Вернуться к папке", systemImage: "chevron.left", action: hideDeviceMedia)
+                Label("Фото с iPhone / iPad", systemImage: "iphone")
+                    .labelStyle(.titleAndIcon).fontWeight(.semibold)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                fileControls
+            }
+        }
+        .buttonStyle(.plain).labelStyle(.iconOnly).padding(.horizontal, 10).frame(height: 42)
+        .background(active ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07))
+        .overlay(alignment: .top) { if active { Color.accentColor.frame(height: 2) } }
+    }
+
+    private var fileControls: some View {
+        Group {
             Button("Назад", systemImage: "chevron.left") { model.navigate(.previous) }
                 .disabled(model.back.isEmpty)
             Button("Вперёд", systemImage: "chevron.right") { model.navigate(.next) }
@@ -132,9 +158,11 @@ struct Browser: View {
                 Image(systemName: "square.grid.2x2").tag(true)
             }.pickerStyle(.segmented).labelsHidden().frame(width: 76)
         }
-        .buttonStyle(.plain).labelStyle(.iconOnly).padding(.horizontal, 10).frame(height: 42)
-        .background(active ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07))
-        .overlay(alignment: .top) { if active { Color.accentColor.frame(height: 2) } }
+    }
+
+    private func selectFolder(_ url: URL) {
+        if deviceMedia != nil { hideDeviceMedia() }
+        model.load(url)
     }
 
     private var ancestors: [URL] {
