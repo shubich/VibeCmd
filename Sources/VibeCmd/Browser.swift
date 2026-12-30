@@ -16,6 +16,15 @@ struct Browser: View {
     @State private var anchor: URL?
     @State private var volumes: [URL] = []
 
+    private enum Columns {
+        static let outerInset: CGFloat = 6
+        static let innerInset: CGFloat = 7
+        static let spacing: CGFloat = 8
+        static let icon: CGFloat = 18
+        static let size: CGFloat = 72
+        static let date: CGFloat = 130
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             controls
@@ -26,19 +35,17 @@ struct Browser: View {
                 if !model.search.isEmpty {
                     Button("Очистить", systemImage: "xmark.circle.fill") { model.search = "" }.labelStyle(.iconOnly)
                 }
-                ForEach(Order.allCases, id: \.self) { order in
-                    Button {
-                        model.sort(by: order)
-                    } label: {
-                        HStack(spacing: 2) {
-                            Text(order.rawValue)
-                            if model.order == order {
-                                Image(systemName: model.ascending ? "chevron.up" : "chevron.down")
-                            }
-                        }
-                    }.foregroundStyle(order == model.order ? Color.accentColor : .secondary)
-                }
             }.font(.callout).buttonStyle(.plain).padding(.horizontal, 12).frame(height: 32)
+            Divider()
+            HStack(spacing: Columns.spacing) {
+                if !model.grid { Color.clear.frame(width: Columns.icon) }
+                sortButton(.name)
+                sortButton(.size, width: Columns.size)
+                sortButton(.date, width: Columns.date)
+            }
+            .padding(.horizontal, Columns.outerInset + Columns.innerInset)
+            .frame(height: 26)
+            .background(Color.secondary.opacity(0.06))
             Divider()
             if let error = model.error {
                 HStack {
@@ -66,6 +73,22 @@ struct Browser: View {
         .onAppear { updateVolumes() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in updateVolumes() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in updateVolumes() }
+    }
+
+    private func sortButton(_ order: Order, width: CGFloat? = nil) -> some View {
+        Button { model.sort(by: order) } label: {
+            HStack(spacing: 2) {
+                Text(order.rawValue)
+                if model.order == order {
+                    Image(systemName: model.ascending ? "chevron.up" : "chevron.down")
+                        .imageScale(.small)
+                }
+            }
+            .frame(minWidth: width, maxWidth: width ?? .infinity, alignment: order == .name ? .leading : .trailing)
+            .contentShape(Rectangle())
+        }
+        .font(.callout).buttonStyle(.plain)
+        .foregroundStyle(order == model.order ? Color.accentColor : .secondary)
     }
 
     private func updateVolumes() {
@@ -168,7 +191,7 @@ struct Browser: View {
                             })
                             .contextMenu { menu(for: entry) }
                     }
-                }.padding(6)
+                }.padding(Columns.outerInset)
             }
             .id(model.location)
             .overlay {
@@ -204,22 +227,23 @@ struct Browser: View {
 
     private func cell(_ entry: Entry) -> some View {
         let selected = model.selection.contains(entry.id)
-        let layout = model.grid ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: 8))
+        let layout = model.grid ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: Columns.spacing))
         return layout {
             Thumbnail(entry: entry, grid: model.grid).id(model.grid)
+                .frame(width: model.grid ? nil : Columns.icon)
             Text(entry.name).lineLimit(model.grid ? 2 : 1).truncationMode(.middle)
                 .multilineTextAlignment(model.grid ? .center : .leading)
                 .frame(maxWidth: .infinity, alignment: model.grid ? .center : .leading)
             if !model.grid {
                 Group {
                     Text(entry.size.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "—")
-                        .frame(width: 72, alignment: .trailing)
+                        .frame(width: Columns.size, alignment: .trailing)
                     Text(entry.modified?.formatted(date: .numeric, time: .shortened) ?? "")
-                        .frame(width: 130, alignment: .trailing)
+                        .frame(width: Columns.date, alignment: .trailing)
                 }.font(.caption).lineLimit(1).foregroundStyle(selected && active ? Color.white : .secondary)
             }
         }
-        .padding(.horizontal, 7).frame(height: model.grid ? 122 : 26)
+        .padding(.horizontal, Columns.innerInset).frame(height: model.grid ? 122 : 26)
         .foregroundStyle(selected && active ? Color.white : .primary)
         .background(selected ? (active ? Color.accentColor : Color.secondary.opacity(0.2)) : .clear,
                     in: RoundedRectangle(cornerRadius: model.grid ? 10 : 5))
