@@ -1,0 +1,70 @@
+import SwiftUI
+import Files
+
+struct Properties: View {
+    let entry: Entry
+    @Environment(\.dismiss) private var dismiss
+    @State private var details: Details?
+    @State private var failure: String?
+
+    private struct Details: Sendable {
+        let localizedTypeDescription: String?
+        let fileSize: Int?
+        let creationDate: Date?
+        let contentModificationDate: Date?
+        let isReadable: Bool?
+        let isWritable: Bool?
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Свойства", systemImage: "info.circle").font(.title2.bold())
+            Text(entry.name).font(.headline).textSelection(.enabled)
+            Divider()
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                row("Путь", entry.id.path)
+                if let details {
+                    row("Тип", details.localizedTypeDescription)
+                    if !entry.folder, let bytes = details.fileSize {
+                        row("Размер", "\(bytes.formatted()) байт")
+                    }
+                    row("Создан", details.creationDate?.formatted())
+                    row("Изменён", details.contentModificationDate?.formatted())
+                    row("Чтение", details.isReadable.map { $0 ? "Да" : "Нет" })
+                    row("Запись", details.isWritable.map { $0 ? "Да" : "Нет" })
+                }
+            }.textSelection(.enabled)
+            if let failure { Text(failure).foregroundStyle(.red) }
+            else if details == nil { ProgressView().controlSize(.small) }
+            HStack {
+                Spacer()
+                Button("Закрыть") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24).frame(width: 470)
+        .task(id: entry.id) {
+            let url = entry.id
+            do {
+                details = try await Task.detached(priority: .userInitiated) {
+                    var file = url
+                    file.removeAllCachedResourceValues()
+                    let values = try file.resourceValues(forKeys: [
+                        .localizedTypeDescriptionKey, .fileSizeKey, .creationDateKey,
+                        .contentModificationDateKey, .isReadableKey, .isWritableKey
+                    ])
+                    return Details(localizedTypeDescription: values.localizedTypeDescription,
+                                   fileSize: values.fileSize, creationDate: values.creationDate,
+                                   contentModificationDate: values.contentModificationDate,
+                                   isReadable: values.isReadable, isWritable: values.isWritable)
+                }.value
+            } catch { failure = error.localizedDescription }
+        }
+    }
+
+    private func row(_ title: String, _ value: String?) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+            Text(value ?? "—").fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

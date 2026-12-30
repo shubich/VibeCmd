@@ -1,5 +1,6 @@
 APP := dist/VibeCmd.app
 ICON := .build/VibeCmd.iconset
+SIGN_IDENTITY ?= -
 
 .PHONY: app test
 app:
@@ -9,7 +10,7 @@ app:
 	cp Resources/Info.plist $(APP)/Contents/
 	swift Tools/Icon.swift $(ICON)
 	iconutil -c icns $(ICON) -o $(APP)/Contents/Resources/VibeCmd.icns
-	codesign --force --sign - $(APP)
+	codesign --force --sign "$(SIGN_IDENTITY)" $(APP)
 	codesign --verify --strict $(APP)
 
 test:

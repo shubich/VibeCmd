@@ -11,6 +11,7 @@ struct Browser: View {
     let activate: () -> Void
     let swap: () -> Void
     let open: (Entry) -> Void
+    let properties: (Entry) -> Void
     let perform: (Command) -> Void
     @State private var anchor: URL?
     @State private var volumes: [URL] = []
@@ -126,6 +127,7 @@ struct Browser: View {
     @ViewBuilder
     private func menu(for entry: Entry) -> some View {
         Button("Открыть") { activate(); open(entry) }
+        Button("Свойства", systemImage: "info.circle") { activate(); properties(entry) }
         Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) }
         Divider()
         ForEach([Command.rename, .preview, .copy, .move, .trash]) { action in

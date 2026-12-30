@@ -10,7 +10,19 @@ struct VibeCmd: App {
                 .frame(minWidth: 860, minHeight: 470)
         }
         .defaultSize(width: 1150, height: 700)
-        .commands { CommandGroup(replacing: .newItem) {} }
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appSettings) {
+                Button("Доступ к файлам и папкам…") {
+                    let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
+                    if !NSWorkspace.shared.open(settings) {
+                        let alert = NSAlert()
+                        alert.messageText = "Откройте Системные настройки → Конфиденциальность и безопасность → Файлы и папки."
+                        alert.runModal()
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -42,6 +54,7 @@ struct Commander: View {
     @State private var prompt: Command?
     @State private var input = ""
     @State private var preview: URL?
+    @State private var inspected: Entry?
     @State private var failure: String?
     @State private var busy = false
     @FocusState private var focus: Bool?
@@ -76,6 +89,8 @@ struct Commander: View {
         .toolbar {
             ToolbarItemGroup {
                 Button("Обновить", systemImage: "arrow.clockwise") { refresh() }.keyboardShortcut("r")
+                Button("Свойства", systemImage: "info.circle") { inspected = active.selected.first }
+                    .keyboardShortcut("i").disabled(active.selection.count != 1)
                 Button("Перейти к папке", systemImage: "folder") { perform(.path) }.keyboardShortcut("g", modifiers: [.command, .shift])
                 Button("Подключиться к SMB", systemImage: "network") { perform(.server) }.keyboardShortcut("k")
                 Toggle(isOn: Binding(get: { active.hidden }, set: { active.hidden = $0; active.load() })) {
@@ -86,6 +101,9 @@ struct Commander: View {
         .disabled(busy)
         .overlay { if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
         .quickLookPreview($preview)
+        .sheet(item: $inspected, onDismiss: { focus = rightActive }) { entry in
+            Properties(entry: entry)
+        }
         .sheet(item: $prompt, onDismiss: { focus = rightActive }) { action in
             dialog(action)
         }
@@ -105,7 +123,7 @@ struct Commander: View {
                 open: { entry in
                     if entry.folder { model.load(entry.id) }
                     else if !NSWorkspace.shared.open(entry.id) { failure = "Не удалось открыть \(entry.name)" }
-                }, perform: perform)
+                }, properties: { inspected = $0 }, perform: perform)
             .frame(minWidth: 415, maxWidth: .infinity)
     }
 
