@@ -68,7 +68,7 @@ struct Properties: View {
             if let details {
                 row("Тип", details.localizedTypeDescription)
                 if !entry.folder, let bytes = details.fileSize {
-                    row("Размер", "\(bytes.formatted()) байт")
+                    row("Размер", "\(bytes.formatted()) байт (\(readableSize(bytes)))")
                 }
                 row("Создан", details.creationDate?.formatted())
                 row("Изменён", details.contentModificationDate?.formatted())
@@ -88,6 +88,16 @@ struct Properties: View {
                 if let value = media.captured { row("Дата съёмки", value) }
             }
         }.textSelection(.enabled)
+    }
+
+    private func readableSize(_ bytes: Int) -> String {
+        let (divisor, unit): (Double, String) = switch bytes {
+        case 1_000_000_000...: (1_000_000_000, "ГБ")
+        case 1_000_000...: (1_000_000, "МБ")
+        default: (1_000, "КБ")
+        }
+        let value = (Double(bytes) / divisor).formatted(.number.precision(.fractionLength(0...3)))
+        return "\(value) \(unit)"
     }
 
     private func row(_ title: String, _ value: String?) -> some View {
