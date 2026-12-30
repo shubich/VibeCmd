@@ -97,7 +97,7 @@ struct Properties: View {
         case 1_000_000...: (1_000_000, "МБ")
         default: (1_000, "КБ")
         }
-        let value = (Double(bytes) / divisor).formatted(.number.precision(.fractionLength(0...3)))
+        let value = (Double(bytes) / divisor).formatted(.number.precision(.fractionLength(0...2)))
         return "\(value) \(unit)"
     }
 
