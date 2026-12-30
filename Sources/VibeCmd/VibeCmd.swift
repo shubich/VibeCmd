@@ -12,6 +12,7 @@ struct VibeCmd: App {
         .defaultSize(width: 1150, height: 700)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            HelpCommands()
             CommandGroup(after: .appSettings) {
                 Button("Доступ к файлам и папкам…") {
                     let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
@@ -28,6 +29,11 @@ struct VibeCmd: App {
             if let entry { Properties(entry: entry) }
         }
         .windowResizability(.contentSize)
+
+        Settings { Preferences() }
+
+        Window("Справка VibeCmd", id: "help") { HelpView() }
+            .defaultSize(width: 560, height: 580)
     }
 }
 

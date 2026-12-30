@@ -14,12 +14,14 @@ struct Browser: View {
     let properties: (Entry) -> Void
     let perform: (Command) -> Void
     @State private var volumes: [URL] = []
+    private var appearance = FileAppearance()
+    private var iconSize: CGFloat { model.grid ? appearance.thumbnailSize : appearance.listHeight - 8 }
+    private var cellHeight: CGFloat { model.grid ? appearance.thumbnailSize + 46 : appearance.listHeight }
 
     private enum Columns {
         static let outerInset: CGFloat = 6
         static let innerInset: CGFloat = 7
         static let spacing: CGFloat = 8
-        static let icon: CGFloat = 18
         static let size: CGFloat = 72
         static let date: CGFloat = 130
     }
@@ -37,7 +39,7 @@ struct Browser: View {
             }.font(.callout).buttonStyle(.plain).padding(.horizontal, 12).frame(height: 32)
             Divider()
             HStack(spacing: Columns.spacing) {
-                if !model.grid { Color.clear.frame(width: Columns.icon) }
+                if !model.grid { Color.clear.frame(width: iconSize) }
                 sortButton(.name)
                 sortButton(.size, width: Columns.size)
                 sortButton(.date, width: Columns.date)
@@ -54,7 +56,7 @@ struct Browser: View {
                 }.padding(10)
             }
             GeometryReader { geometry in
-                contents(model.visible, columns: max(1, Int((geometry.size.width - 16) / 112)),
+                contents(model.visible, columns: max(1, Int((geometry.size.width - 16) / (appearance.thumbnailSize + 36))),
                          height: geometry.size.height)
             }
             Divider()
@@ -178,7 +180,19 @@ struct Browser: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6),
                                          count: model.grid ? columns : 1), spacing: model.grid ? 6 : 1) {
                     ForEach(items) { entry in
-                        cell(entry).anchorPreference(key: FileBounds.self, value: .bounds) { [entry.id: $0] }
+                        cell(entry)
+                            .anchorPreference(key: FileBounds.self, value: .bounds) { [entry.id: $0] }
+                    }
+                }
+                .background {
+                    if !model.grid && appearance.alternateRows {
+                        let height = cellHeight
+                        Canvas { context, size in
+                            for y in stride(from: height + 1, to: size.height, by: 2 * (height + 1)) {
+                                let rect = CGRect(x: 0, y: y, width: size.width, height: height)
+                                context.fill(Path(roundedRect: rect, cornerRadius: 5), with: .color(.secondary.opacity(0.07)))
+                            }
+                        }
                     }
                 }
                 .padding(Columns.outerInset)
@@ -225,9 +239,11 @@ struct Browser: View {
         let selected = model.selection.contains(entry.id)
         let layout = model.grid ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: Columns.spacing))
         return layout {
-            Thumbnail(entry: entry, grid: model.grid, archived: model.readOnly).id(model.grid)
-                .frame(width: model.grid ? nil : Columns.icon)
+            Thumbnail(entry: entry, size: iconSize, preview: model.grid && appearance.showPreviews,
+                      archived: model.readOnly)
+                .id(model.grid && appearance.showPreviews ? iconSize : 0)
             Text(entry.name).lineLimit(model.grid ? 2 : 1).truncationMode(.middle)
+                .font(model.grid ? .body : .system(size: appearance.listFont))
                 .multilineTextAlignment(model.grid ? .center : .leading)
                 .frame(maxWidth: .infinity, alignment: model.grid ? .center : .leading)
             if !model.grid {
@@ -236,10 +252,11 @@ struct Browser: View {
                         .frame(width: Columns.size, alignment: .trailing)
                     Text(entry.modified?.formatted(date: .numeric, time: .shortened) ?? "")
                         .frame(width: Columns.date, alignment: .trailing)
-                }.font(.caption).lineLimit(1).foregroundStyle(selected && active ? Color.white : .secondary)
+                }.font(.system(size: appearance.listFont - 2)).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(selected && active ? Color.white : .secondary)
             }
         }
-        .padding(.horizontal, Columns.innerInset).frame(height: model.grid ? 122 : 26)
+        .padding(.horizontal, Columns.innerInset).frame(height: cellHeight)
         .foregroundStyle(selected && active ? Color.white : .primary)
         .background(selected ? (active ? Color.accentColor : Color.secondary.opacity(0.2)) : .clear,
                     in: RoundedRectangle(cornerRadius: model.grid ? 10 : 5))
@@ -249,14 +266,15 @@ struct Browser: View {
 
 private struct Thumbnail: View {
     let entry: Entry
-    let grid: Bool
+    let size: CGFloat
+    let preview: Bool
     let archived: Bool
     @State private var image: NSImage?
     @Environment(\.displayScale) private var scale
 
     var body: some View {
         (image.map { Image(nsImage: $0) } ?? Image(systemName: entry.folder ? "folder.fill" : "doc"))
-            .resizable().scaledToFit().frame(width: grid ? 76 : 18, height: grid ? 76 : 18)
+            .resizable().scaledToFit().frame(width: size, height: size)
             .task(id: entry) {
                 image = nil
                 guard !archived else { return }
@@ -265,8 +283,8 @@ private struct Thumbnail: View {
                 }.value
                 guard !Task.isCancelled else { return }
                 image = icon
-                guard grid, !entry.folder else { return }
-                let request = QLThumbnailGenerator.Request(fileAt: entry.id, size: CGSize(width: 76, height: 76),
+                guard preview, !entry.folder else { return }
+                let request = QLThumbnailGenerator.Request(fileAt: entry.id, size: CGSize(width: size, height: size),
                                                            scale: scale, representationTypes: .thumbnail)
                 do {
                     let thumbnail = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)

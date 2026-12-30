@@ -1,0 +1,72 @@
+import SwiftUI
+
+struct HelpCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .help) {
+            Button("Справка VibeCmd") { openWindow(id: "help") }
+                .keyboardShortcut("?", modifiers: .command)
+        }
+        CommandGroup(replacing: .appInfo) {
+            Button("О программе VibeCmd") {
+                NSApp.orderFrontStandardAboutPanel(options: [
+                    .credits: NSAttributedString(string: "Двухпанельный файловый менеджер для macOS\nАрхивы: системная библиотека libarchive")
+                ])
+            }
+        }
+    }
+}
+
+struct HelpView: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(spacing: 12) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 60, height: 60)
+                    VStack(alignment: .leading) {
+                        Text("VibeCmd").font(.largeTitle.bold())
+                        Text("Краткое руководство").foregroundStyle(.secondary)
+                    }
+                }
+                Text("Цветная полоса отмечает активную панель. Для копирования и переноса сначала откройте папку назначения в другой панели.")
+                GroupBox {
+                    Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
+                        shortcut("Tab", "Переключить панель")
+                        shortcut("Enter / двойной клик", "Открыть файл, папку или архив")
+                        shortcut("⌘↑  /  ⇧⌘G", "На уровень выше / перейти по пути")
+                        shortcut("⌘A  /  Shift + стрелки", "Выделить всё / изменить диапазон")
+                        shortcut("F2  /  F3  /  F4", "Переименовать / просмотр / редактор")
+                        shortcut("F5  /  F6", "Копировать / переместить")
+                        shortcut("F7  /  F8", "Новая папка / в Корзину")
+                        shortcut("Backspace / Delete", "Запросить удаление выделенного")
+                        shortcut("⌘I  /  ⇧⌘K", "Свойства / создать архив")
+                        shortcut("⌘R  /  ⇧⌘.", "Обновить / показать скрытые файлы")
+                        shortcut("⌘K  /  ⌘,", "Подключить SMB / настройки")
+                    }.padding(8)
+                } label: { Label("Клавиши", systemImage: "keyboard") }
+                topic("Выделение", "Потяните мышью для выделения рамкой. ⌘-клик переключает отдельные файлы, Shift-клик выделяет диапазон. Клик по пустому месту снимает выделение.")
+                topic("Архивы", "ZIP, 7Z, RAR и TAR открываются для чтения без распаковки. Для создания архива выберите «Сжать…» в контекстном меню. Пароль доступен для ZIP, создание RAR требует утилиты rar.")
+                topic("Сеть и доступ", "Введите адрес smb://сервер/ресурс и выберите подключённый том в меню дисков. Разрешения на папки проверьте в меню VibeCmd → Доступ к файлам и папкам…")
+                SettingsLink { Label("Настроить вид панелей", systemImage: "gearshape") }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minWidth: 480, minHeight: 360)
+    }
+
+    private func shortcut(_ keys: String, _ action: String) -> some View {
+        GridRow {
+            Text(keys).fontWeight(.medium).foregroundStyle(Color.accentColor)
+            Text(action)
+        }
+    }
+
+    private func topic(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.headline)
+            Text(text).foregroundStyle(.secondary)
+        }
+    }
+}
