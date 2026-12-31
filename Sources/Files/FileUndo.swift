@@ -48,6 +48,7 @@ public struct FileUndoStep: Sendable {
     }
 
     private enum Change: Sendable {
+        case rename(Relocation)
         case move(Relocation)
         case restoreTrash(Relocation)
         case trashAgain(Relocation)
@@ -59,6 +60,12 @@ public struct FileUndoStep: Sendable {
 
     static func move(_ original: URL, using operation: () throws -> URL) throws -> Self {
         Self(change: .move(try relocate(original, using: operation)))
+    }
+
+    static func prepareRename(_ source: URL, to target: URL) throws -> Self {
+        let relocation = Relocation(item: source, original: target, identity: try Stamp(source).identity,
+                                    parent: try parentIdentity(of: target))
+        return Self(change: .rename(relocation))
     }
 
     static func trashed(_ original: URL) throws -> Self {
@@ -98,6 +105,14 @@ public struct FileUndoStep: Sendable {
     public func reverse() throws -> Self {
         let manager = FileManager.default
         switch change {
+        case let .rename(relocation):
+            try relocation.validate()
+            guard renamex_np(relocation.item.path, relocation.original.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                              userInfo: [NSFilePathErrorKey: relocation.original.path])
+            }
+            return Self(change: .rename(Relocation(item: relocation.original, original: relocation.item,
+                                                    identity: relocation.identity, parent: relocation.parent)))
         case let .move(relocation):
             return try Self.move(relocation.item) {
                 try relocation.restore()

@@ -102,10 +102,11 @@ enum Command: String, CaseIterable, Identifiable {
     case archive = "Сжать…"
     case extract = "Распаковать…"
     case createText = "Новый текстовый документ"
+    case batchRename = "Пакетное переименование…"
     var id: Self { self }
     var icon: String {
         switch self {
-        case .rename: "pencil"
+        case .rename, .batchRename: "pencil"
         case .preview: "eye"
         case .edit: "square.and.pencil"
         case .copy: "doc.on.doc"
@@ -198,6 +199,8 @@ struct Commander: View {
                     .keyboardShortcut("i").disabled(deviceSide == rightActive || active.readOnly || active.selection.count != 1)
                 Button(Command.archive.rawValue, systemImage: Command.archive.icon) { perform(.archive) }
                     .keyboardShortcut("k", modifiers: [.command, .shift]).disabled(!available(.archive))
+                Button(Command.batchRename.rawValue, systemImage: "character.cursor.ibeam") { perform(.batchRename) }
+                    .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(!available(.batchRename))
                 Button("Перейти к папке", systemImage: "folder") { perform(.path) }
                     .keyboardShortcut("g", modifiers: [.command, .shift]).disabled(!available(.path))
                 Button("Подключиться к SMB", systemImage: "network") { perform(.server) }.keyboardShortcut("k")
@@ -275,6 +278,14 @@ struct Commander: View {
                 ArchiveDialog(sources: active.selected.map(\.id), directory: active.location) { job in
                     prompt = nil
                     execute { try job.run() }
+                }
+            } else if action == .batchRename {
+                BatchRenameDialog(entries: active.selected) { changes in
+                    prompt = nil
+                    let undo = FileUndoLog()
+                    execute(onCompletion: { recordUndo("переименование", undo) }) {
+                        try BatchRename.run(changes, undo: undo)
+                    }
                 }
             } else {
                 dialog(action)
@@ -461,7 +472,9 @@ struct Commander: View {
         }
         if active.readOnly && action != .path && action != .server { return false }
         return switch action {
-        case .rename, .preview: active.selection.count == 1
+        case .rename: !active.selected.isEmpty
+        case .batchRename: active.selected.count > 1
+        case .preview: active.selection.count == 1
         case .edit: active.selection.count == 1 && active.selected.first?.folder == false
         case .copy: !active.selected.isEmpty
         case .move: !singlePane && deviceSide == nil && !other.readOnly && !active.selection.isEmpty && active.location != other.location
@@ -493,7 +506,9 @@ struct Commander: View {
                 catch { failure = error.localizedDescription }
             }
             return
-        case .rename: input = active.selected.first?.name ?? ""
+        case .rename:
+            if active.selected.count > 1 { prompt = .batchRename; return }
+            input = active.selected.first?.name ?? ""
         case .create: input = "Новая папка"
         case .createText: input = "\(action.rawValue).txt"
         case .server: input = "smb://"
@@ -674,7 +689,7 @@ struct Commander: View {
                 return
             }
             return
-        case .copy, .preview, .edit, .archive, .extract: return
+        case .copy, .preview, .edit, .archive, .extract, .batchRename: return
         }
         let urls = active.selected.map(\.id)
         let undo = FileUndoLog()

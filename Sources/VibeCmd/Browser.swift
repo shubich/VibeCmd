@@ -281,8 +281,10 @@ struct Browser: View {
         menu.addItem(.separator())
         let archiveAction: Command = model.selectedArchive == nil ? .archive : .extract
         for action in [Command.rename, .preview, .copy, .move, archiveAction, .trash] {
-            let item = FileMenuItem(action.rawValue) {
-                if action == .rename || action == .preview { model.select(entry.id) }
+            let title = action == .rename && model.selection.contains(entry.id) && model.selection.count > 1
+                ? Command.batchRename.rawValue : action.rawValue
+            let item = FileMenuItem(title) {
+                if action == .preview { model.select(entry.id) }
                 perform(action)
             }
             item.image = NSImage(systemSymbolName: action.icon, accessibilityDescription: nil)
