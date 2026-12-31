@@ -88,6 +88,10 @@ final class Pane {
         if !selection.contains(id) { select(id) }
     }
 
+    func selectAllVisible() {
+        replaceSelection(Set(visible.map(\.id)))
+    }
+
     func entry(for id: URL) -> Entry? { byURL[id] }
 
     var selectedArchive: URL? {

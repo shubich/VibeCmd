@@ -94,5 +94,11 @@ final class PaneTests: XCTestCase {
         XCTAssertTrue(pane.selection.isEmpty)
         XCTAssertEqual(pane.moveCursor(by: 1, extending: true), ids[0])
         XCTAssertEqual(pane.selection, [ids[0]])
+        pane.selectAllVisible()
+        XCTAssertEqual(pane.selection, Set(ids))
+        pane.search = "c"
+        pane.replaceSelection([])
+        pane.selectAllVisible()
+        XCTAssertEqual(pane.selection, [ids[2]])
     }
 }

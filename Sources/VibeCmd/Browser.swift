@@ -8,6 +8,7 @@ struct Browser: View {
     let active: Bool
     var focus: FocusState<Bool?>.Binding
     let side: Bool
+    let previewedItem: URL?
     let activate: () -> Void
     let swap: () -> Void
     let open: (Entry) -> Void
@@ -181,10 +182,19 @@ struct Browser: View {
         if model.location.path != "/" { model.load(model.location.deletingLastPathComponent()) }
     }
 
-    private func menu(for entry: Entry) -> NSMenu {
+    private func menu(for entry: Entry?) -> NSMenu? {
         activate()
-        model.selectContext(entry.id)
         let menu = NSMenu()
+        guard let entry else {
+            model.replaceSelection([])
+            guard !model.readOnly else { return nil }
+            let action = Command.create
+            let item = FileMenuItem(action.rawValue) { perform(action) }
+            item.image = NSImage(systemSymbolName: action.icon, accessibilityDescription: nil)
+            menu.addItem(item)
+            return menu
+        }
+        model.selectContext(entry.id)
         if model.readOnly {
             if entry.folder { menu.addItem(FileMenuItem("Открыть") { open(entry) }) }
             menu.addItem(FileMenuItem("На уровень выше") { up() })
@@ -232,7 +242,8 @@ struct Browser: View {
                 .overlayPreferenceValue(FileBounds.self) { anchors in
                     GeometryReader { geometry in
                         FilePointer(layout: FileFrames(frames: anchors.mapValues { geometry[$0] }),
-                                    model: model, activate: activate, open: open, menu: menu)
+                                    model: model, activate: activate, isListFocused: { focus.wrappedValue == side },
+                                    open: open, menu: menu)
                     }
                 }
             }
@@ -241,8 +252,10 @@ struct Browser: View {
                 if model.loading { ProgressView() }
                 else if items.isEmpty && model.error == nil {
                     ContentUnavailableView(model.search.isEmpty ? "Папка пуста" : "Нет совпадений", systemImage: "folder")
+                        .allowsHitTesting(false)
                 }
             }
+            .onChange(of: previewedItem) { _, id in if let id { proxy.scrollTo(id) } }
             .focusable().focused(focus, equals: side).focusEffectDisabled()
             .onKeyPress(phases: [.down, .repeat]) { key in
                 switch key.key {
@@ -252,7 +265,6 @@ struct Browser: View {
                 case .delete, .deleteForward, "\u{8}":
                     if !model.readOnly && !model.selection.isEmpty && key.phase == .down { perform(.trash) }
                 case .upArrow where key.modifiers.contains(.command): up()
-                case "a" where key.modifiers.contains(.command): model.replaceSelection(Set(items.map(\.id)))
                 case .upArrow, .downArrow, .leftArrow, .rightArrow:
                     guard !items.isEmpty else { return .handled }
                     let step = model.grid ? columns : 1

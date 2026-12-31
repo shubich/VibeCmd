@@ -25,8 +25,9 @@ struct FilePointer: NSViewRepresentable {
     let layout: FileFrames
     let model: Pane
     let activate: () -> Void
+    let isListFocused: () -> Bool
     let open: (Entry) -> Void
-    let menu: (Entry) -> NSMenu
+    let menu: (Entry?) -> NSMenu?
 
     func makeNSView(context: Context) -> Surface { Surface() }
 
@@ -44,6 +45,7 @@ struct FilePointer: NSViewRepresentable {
         var enabled = true
         private var origin: CGPoint?
         private var baseline = Set<URL>()
+        private var keyMonitor: Any?
         private let marquee: NSView = {
             let box = NSView()
             box.wantsLayer = true
@@ -55,6 +57,25 @@ struct FilePointer: NSViewRepresentable {
 
         override var isFlipped: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+                self.keyMonitor = nil
+            }
+            guard window != nil else { return }
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      self.enabled, let pointer = self.pointer, pointer.isListFocused(),
+                      !(window.firstResponder is NSTextView),
+                      event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+                      event.characters?.lowercased() == "a" || event.charactersIgnoringModifiers?.lowercased() == "a"
+                else { return event }
+                pointer.model.selectAllVisible()
+                return nil
+            }
+        }
 
         override func mouseDown(with event: NSEvent) {
             guard enabled, let pointer else { return }
@@ -97,12 +118,8 @@ struct FilePointer: NSViewRepresentable {
         override func rightMouseDown(with event: NSEvent) {
             guard enabled, let pointer else { return }
             let point = convert(event.locationInWindow, from: nil)
-            guard let id = pointer.layout.item(at: point), let entry = pointer.model.entry(for: id) else {
-                pointer.activate()
-                pointer.model.replaceSelection([])
-                return
-            }
-            NSMenu.popUpContextMenu(pointer.menu(entry), with: event, for: self)
+            let entry = pointer.layout.item(at: point).flatMap { pointer.model.entry(for: $0) }
+            if let menu = pointer.menu(entry) { NSMenu.popUpContextMenu(menu, with: event, for: self) }
         }
     }
 }

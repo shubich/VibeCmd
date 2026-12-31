@@ -74,6 +74,7 @@ struct Commander: View {
     @State private var prompt: Command?
     @State private var input = ""
     @State private var preview: URL?
+    @State private var previewSource: (pane: Pane, items: [URL])?
     @Environment(\.openWindow) private var openWindow
     @State private var failure: String?
     @State private var busy = false
@@ -118,6 +119,8 @@ struct Commander: View {
         .toolbar {
             ToolbarItemGroup {
                 Button("Обновить", systemImage: "arrow.clockwise") { refresh() }.keyboardShortcut("r")
+                Button(Command.create.rawValue, systemImage: Command.create.icon) { perform(.create) }
+                    .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(!available(.create))
                 Button("Свойства", systemImage: "info.circle") {
                     if let entry = active.selected.first { openWindow(id: "properties", value: entry) }
                 }
@@ -149,7 +152,11 @@ struct Commander: View {
             else if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) }
         }
         .onExitCommand { if deviceActive { deviceSelection.removeAll() } }
-        .quickLookPreview($preview)
+        .quickLookPreview($preview, in: previewSource?.items ?? [])
+        .onChange(of: preview) { _, id in
+            if let id { previewSource?.pane.select(id) }
+            else { previewSource = nil }
+        }
         .sheet(item: $prompt, onDismiss: { activate(rightActive) }) { action in
             if action == .extract, let source = active.selectedArchive {
                 ExtractionDialog(source: source) { target, password in
@@ -190,6 +197,7 @@ struct Commander: View {
             ? DeviceMediaView(catalog: deviceCatalog, selection: $deviceSelection, activate: { activate(rightSide) })
             : nil
         return Browser(model: model, active: rightActive == rightSide, focus: $focus, side: rightSide,
+                previewedItem: previewSource?.pane === model ? preview : nil,
                 activate: { activate(rightSide) },
                 swap: { activate(!rightSide) },
                 open: { entry in
@@ -248,8 +256,10 @@ struct Commander: View {
         case .preview:
             if let url = active.selectedArchive {
                 active.load(url, archive: url)
-            } else {
-                preview = active.selection.first
+            } else if let item = active.selected.first {
+                let visible = active.visible.map(\.id)
+                previewSource = (active, visible.contains(item.id) ? visible : [item.id])
+                preview = item.id
             }
             return
         case .edit:
