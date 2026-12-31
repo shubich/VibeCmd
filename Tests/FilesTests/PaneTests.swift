@@ -5,6 +5,16 @@ import Files
 @testable import VibeCmd
 
 final class PaneTests: XCTestCase {
+    func testBackspaceTrashesWithoutConfirmationOnlyWithCommandAndWritableSelection() {
+        typealias Action = FilePointer.BackspaceAction
+        XCTAssertEqual(Action(modifiers: .command, hasSelection: true, readOnly: false), .trashImmediately)
+        XCTAssertEqual(Action(modifiers: [], hasSelection: true, readOnly: false), .confirmTrash)
+        XCTAssertEqual(Action(modifiers: [], hasSelection: false, readOnly: false), .previous)
+        XCTAssertNil(Action(modifiers: .command, hasSelection: false, readOnly: false))
+        XCTAssertNil(Action(modifiers: .command, hasSelection: true, readOnly: true))
+        XCTAssertNil(Action(modifiers: [.command, .shift], hasSelection: true, readOnly: false))
+    }
+
     @MainActor
     func testQuickLookVerticalArrowsPreserveTheColumn() throws {
         func key(_ code: Int, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
@@ -80,6 +90,45 @@ final class PaneTests: XCTestCase {
         pane.navigate(.next)
         try await waitForLoad()
         XCTAssertFalse(pane.readOnly)
+    }
+
+    @MainActor
+    func testReturningToParentSelectsTheFolderJustLeft() async throws {
+        let key = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(key, isDirectory: true)
+        let child = root.appendingPathComponent("child", isDirectory: true)
+        let sibling = root.appendingPathComponent("sibling", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        defer {
+            UserDefaults.standard.removeObject(forKey: key)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+
+        let pane = Pane(key, grid: true)
+        func waitForLoad() async throws {
+            while pane.loading { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertNil(pane.error)
+        }
+        pane.load(root)
+        try await waitForLoad()
+        pane.load(child)
+        try await waitForLoad()
+        pane.navigate(.previous)
+        try await waitForLoad()
+        XCTAssertEqual(pane.selected.map(\.name), ["child"])
+
+        pane.load(sibling)
+        try await waitForLoad()
+        pane.load(root)
+        try await waitForLoad()
+        XCTAssertEqual(pane.selected.map(\.name), ["sibling"])
+
+        pane.load(child)
+        try await waitForLoad()
+        pane.load(sibling)
+        try await waitForLoad()
+        XCTAssertTrue(pane.selection.isEmpty)
     }
 
     @MainActor

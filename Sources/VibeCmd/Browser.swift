@@ -14,6 +14,7 @@ struct Browser: View {
     let open: (Entry) -> Void
     let properties: (Entry) -> Void
     let perform: (Command) -> Void
+    let trashImmediately: () -> Void
     let showDeviceMedia: () -> Void
     let deviceMedia: DeviceMediaView?
     let hideDeviceMedia: () -> Void
@@ -262,7 +263,7 @@ struct Browser: View {
                     GeometryReader { geometry in
                         FilePointer(layout: FileFrames(frames: anchors.mapValues { geometry[$0] }),
                                     model: model, activate: activate, isListFocused: { active && focus.wrappedValue == side },
-                                    trashSelection: { perform(.trash) },
+                                    trashSelection: { perform(.trash) }, trashImmediately: trashImmediately,
                                     open: open, menu: menu)
                     }
                 }
@@ -274,6 +275,9 @@ struct Browser: View {
                     ContentUnavailableView(model.search.isEmpty ? "Папка пуста" : "Нет совпадений", systemImage: "folder")
                         .allowsHitTesting(false)
                 }
+            }
+            .onChange(of: model.location) { _, _ in
+                if let id = model.selected.first?.id { proxy.scrollTo(id) }
             }
             .onChange(of: previewedItem) { _, id in if let id { proxy.scrollTo(id) } }
             .focusable().focused(focus, equals: side).focusEffectDisabled()

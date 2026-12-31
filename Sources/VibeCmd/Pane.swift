@@ -149,8 +149,12 @@ final class Pane {
             do {
                 let (result, index, archive) = try await read.value
                 guard token == request else { return }
+                var folderToSelect: URL?
                 if url != location {
                     let old = Place(url: location, archive: current)
+                    if old.url.deletingLastPathComponent().standardizedFileURL.path == url.standardizedFileURL.path {
+                        folderToSelect = result.first { $0.folder && $0.name == old.url.lastPathComponent }?.id
+                    }
                     switch direction {
                     case .normal: back.append(old); forward.removeAll()
                     case .previous: back.removeLast(); forward.append(old)
@@ -169,6 +173,7 @@ final class Pane {
                     ? result : Self.sorted(result, by: order, ascending: ascending)
                 filter()
                 selection.formIntersection(index.keys)
+                if let folderToSelect { select(folderToSelect) }
             } catch {
                 guard token == request else { return }
                 if url == location {

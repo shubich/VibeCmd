@@ -28,6 +28,7 @@ struct FilePointer: NSViewRepresentable {
     let activate: () -> Void
     let isListFocused: () -> Bool
     let trashSelection: () -> Void
+    let trashImmediately: () -> Void
     let open: (Entry) -> Void
     let menu: (Entry?) -> NSMenu?
 
@@ -40,6 +41,22 @@ struct FilePointer: NSViewRepresentable {
     func updateNSView(_ view: Surface, context: Context) {
         view.pointer = self
         view.enabled = context.environment.isEnabled
+    }
+
+    enum BackspaceAction {
+        case previous, confirmTrash, trashImmediately
+
+        init?(modifiers: NSEvent.ModifierFlags, hasSelection: Bool, readOnly: Bool) {
+            if modifiers.isEmpty && !hasSelection {
+                self = .previous
+            } else if hasSelection && !readOnly && modifiers.isEmpty {
+                self = .confirmTrash
+            } else if hasSelection && !readOnly && modifiers == .command {
+                self = .trashImmediately
+            } else {
+                return nil
+            }
+        }
     }
 
     final class Surface: NSView {
@@ -79,9 +96,16 @@ struct FilePointer: NSViewRepresentable {
                     pointer.model.selectAllVisible()
                     return nil
                 }
-                if modifiers.isEmpty, event.keyCode == kVK_Delete, window.attachedSheet == nil,
-                   !pointer.model.readOnly, !pointer.model.selection.isEmpty {
-                    if !event.isARepeat { pointer.trashSelection() }
+                if event.keyCode == kVK_Delete, window.attachedSheet == nil,
+                   let action = BackspaceAction(modifiers: modifiers, hasSelection: !pointer.model.selection.isEmpty,
+                                                readOnly: pointer.model.readOnly) {
+                    if !event.isARepeat {
+                        switch action {
+                        case .previous: pointer.model.navigate(.previous)
+                        case .confirmTrash: pointer.trashSelection()
+                        case .trashImmediately: pointer.trashImmediately()
+                        }
+                    }
                     return nil
                 }
                 return event

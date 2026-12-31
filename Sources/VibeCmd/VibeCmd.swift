@@ -1,5 +1,7 @@
 import SwiftUI
+import AudioToolbox
 import Carbon.HIToolbox
+import OSLog
 import QuickLook
 import Quartz
 import Files
@@ -257,6 +259,10 @@ struct Commander: View {
                     }
                     else if !NSWorkspace.shared.open(entry.id) { failure = "Не удалось открыть \(entry.name)" }
                 }, properties: { openWindow(id: "properties", value: $0) }, perform: perform,
+                trashImmediately: {
+                    guard prompt == nil, !busy, available(.trash) else { return }
+                    submit(.trash)
+                },
                 showDeviceMedia: {
                     let wasHidden = deviceSide == nil
                     if deviceSide != rightSide { deviceSelection.removeAll() }
@@ -463,14 +469,35 @@ struct Commander: View {
         case .copy, .preview, .edit, .archive, .extract: return
         }
         let urls = active.selected.map(\.id)
-        execute { try operation.run(urls) }
+        execute(onSuccess: {
+            if command == .trash && !urls.isEmpty { Self.playTrashSound() }
+        }) {
+            try operation.run(urls)
+        }
     }
 
-    private func execute(_ work: @escaping @Sendable () throws -> Void) {
+    private static func playTrashSound() {
+        let path = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/finder/move to trash.aif"
+        let logger = Logger(subsystem: "local.vibecmd.app", category: "SystemSound")
+        var sound: SystemSoundID = 0
+        let status = AudioServicesCreateSystemSoundID(URL(fileURLWithPath: path) as CFURL, &sound)
+        guard status == kAudioServicesNoError else {
+            logger.error("Could not load Finder Trash sound: \(status)")
+            return
+        }
+        AudioServicesPlaySystemSoundWithCompletion(sound) { [sound] in
+            let status = AudioServicesDisposeSystemSoundID(sound)
+            if status != kAudioServicesNoError { logger.error("Could not dispose of Trash sound: \(status)") }
+        }
+    }
+
+    private func execute(onSuccess: (@MainActor () -> Void)? = nil, _ work: @escaping @Sendable () throws -> Void) {
         busy = true
         Task {
-            do { try await Task.detached(priority: .userInitiated, operation: work).value }
-            catch { failure = error.localizedDescription }
+            do {
+                try await Task.detached(priority: .userInitiated, operation: work).value
+                onSuccess?()
+            } catch { failure = error.localizedDescription }
             busy = false
             refresh()
         }
