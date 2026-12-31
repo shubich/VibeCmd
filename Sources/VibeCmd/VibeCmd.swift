@@ -47,6 +47,7 @@ enum Command: String, CaseIterable, Identifiable {
     case server = "Подключиться к серверу", path = "Перейти к папке"
     case archive = "Сжать…"
     case extract = "Распаковать…"
+    case createText = "Новый текстовый документ"
     var id: Self { self }
     var icon: String {
         switch self {
@@ -56,6 +57,7 @@ enum Command: String, CaseIterable, Identifiable {
         case .copy: "doc.on.doc"
         case .move: "arrow.right.square"
         case .create: "folder.badge.plus"
+        case .createText: "doc.badge.plus"
         case .trash: "trash"
         case .server: "network"
         case .path: "folder"
@@ -320,6 +322,7 @@ struct Commander: View {
             return
         case .rename: input = active.selected.first?.name ?? ""
         case .create: input = "Новая папка"
+        case .createText: input = "\(action.rawValue).txt"
         case .server: input = "smb://"
         case .path: input = active.location.path
         default: input = ""
@@ -441,6 +444,7 @@ struct Commander: View {
         let operation: FileAction
         switch command {
         case .create: operation = .create(active.location, input)
+        case .createText: operation = .createText(active.location, input)
         case .rename: operation = .rename(input)
         case .move: operation = .move(other.location)
         case .trash: operation = .trash

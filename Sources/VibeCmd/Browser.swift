@@ -198,10 +198,11 @@ struct Browser: View {
         guard let entry else {
             model.replaceSelection([])
             guard !model.readOnly else { return nil }
-            let action = Command.create
-            let item = FileMenuItem(action.rawValue) { perform(action) }
-            item.image = NSImage(systemSymbolName: action.icon, accessibilityDescription: nil)
-            menu.addItem(item)
+            for action in [Command.create, .createText] {
+                let item = FileMenuItem(action.rawValue) { perform(action) }
+                item.image = NSImage(systemSymbolName: action.icon, accessibilityDescription: nil)
+                menu.addItem(item)
+            }
             menu.addItem(.separator())
             let directory = model.location
             menu.addItem(FileMenuItem("Свойства") { properties(Entry(directory: directory)) })

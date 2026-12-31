@@ -115,6 +115,7 @@ public final class CopyControl: @unchecked Sendable {
 
 public enum FileAction: Sendable {
     case copy(URL), move(URL), rename(String), create(URL, String), trash
+    case createText(URL, String)
 
     private func child(_ name: String, in directory: URL) throws -> URL {
         guard !["", ".", ".."].contains(name), !name.contains("/"), !name.contains("\0") else {
@@ -126,9 +127,17 @@ public enum FileAction: Sendable {
     public func run(_ sources: [URL], copyControl: CopyControl? = nil,
                     copyProgress: ((FileCopyProgress) -> Void)? = nil) throws {
         let fm = FileManager.default
-        if case let .create(directory, name) = self {
+        switch self {
+        case let .create(directory, name):
             try fm.createDirectory(at: child(name, in: directory), withIntermediateDirectories: false)
             return
+        case let .createText(directory, name):
+            let file = try child(name, in: directory)
+            let target = name.lowercased().hasSuffix(".txt") ? file : file.appendingPathExtension("txt")
+            try Data().write(to: target, options: .withoutOverwriting)
+            return
+        default:
+            break
         }
         for (index, source) in sources.enumerated() {
             if case .copy = self { try copyControl?.checkpoint() }
@@ -160,7 +169,7 @@ public enum FileAction: Sendable {
                 try fm.moveItem(at: source, to: child(name, in: source.deletingLastPathComponent()))
             case .trash:
                 try fm.trashItem(at: source, resultingItemURL: nil)
-            case .create:
+            case .create, .createText:
                 break
             }
         }

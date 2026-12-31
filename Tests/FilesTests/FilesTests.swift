@@ -252,6 +252,20 @@ final class FilesTests: XCTestCase {
         XCTAssertEqual(try Entry.read(root, hidden: false).map(\.name), ["out"])
     }
 
+    func testCreateTextDocumentAddsExtensionAndDoesNotOverwrite() throws {
+        try FileAction.createText(root, "notes").run([])
+        let document = root.appendingPathComponent("notes.txt")
+        XCTAssertEqual(try Data(contentsOf: document), Data())
+        try FileAction.createText(root, "other.TXT").run([])
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("other.TXT")), Data())
+
+        let existing = Data("keep me".utf8)
+        try existing.write(to: document)
+        XCTAssertThrowsError(try FileAction.createText(root, "notes").run([]))
+        XCTAssertEqual(try Data(contentsOf: document), existing)
+        XCTAssertThrowsError(try FileAction.createText(root, "../outside").run([]))
+    }
+
     func testRejectTraversalAndRecursiveCopy() throws {
         for name in ["", ".", "..", "../outside", "x/y"] {
             XCTAssertThrowsError(try FileAction.create(root, name).run([]))
