@@ -6,6 +6,54 @@ import QuickLook
 import Quartz
 import Files
 
+private struct FileUndoCommand {
+    let title: String
+    let perform: () -> Void
+}
+
+private extension FocusedValues {
+    @Entry var fileUndo: FileUndoCommand?
+}
+
+private struct FileUndoCommands: Commands {
+    @FocusedValue(\.fileUndo) private var command
+
+    var body: some Commands {
+        CommandGroup(after: .undoRedo) {
+            Button(command?.title ?? "Отменить файловую операцию") { command?.perform() }
+                .disabled(command == nil)
+        }
+    }
+}
+
+private struct FileUndoShortcut: NSViewRepresentable {
+    let perform: () -> Bool
+
+    func makeNSView(context: Context) -> Monitor { Monitor() }
+    func updateNSView(_ view: Monitor, context: Context) { view.perform = perform }
+
+    final class Monitor: NSView {
+        var perform: (() -> Bool)?
+        private var token: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let token { NSEvent.removeMonitor(token) }
+            token = nil
+            guard window != nil else { return }
+            token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, event.window === window, window.attachedSheet == nil,
+                      !(window.firstResponder is NSTextView),
+                      event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                      event.characters?.lowercased() == "z" || event.charactersIgnoringModifiers?.lowercased() == "z"
+                else { return event }
+                if event.isARepeat { return nil }
+                return self.perform?() == true ? nil : event
+            }
+        }
+    }
+}
+
 @main
 struct VibeCmd: App {
     @State private var deviceCatalog = DeviceCatalog()
@@ -18,6 +66,7 @@ struct VibeCmd: App {
         .defaultSize(width: 1150, height: 700)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            FileUndoCommands()
             HelpCommands()
             CommandGroup(after: .appSettings) {
                 Button("Доступ к файлам и папкам…") {
@@ -75,21 +124,27 @@ struct Commander: View {
     @State private var left = Pane("left", grid: false)
     @State private var right = Pane("right", grid: true)
     @State private var rightActive = false
+    @AppStorage("singlePane") private var singlePane = false
+    @State private var splitRatio: CGFloat = 0.5
     @State private var deviceSide: Bool?
     @State private var deviceSelection: Set<ObjectIdentifier> = []
     @State private var prompt: Command?
+    @State private var pendingCopy: (urls: [URL], items: [DeviceFile], names: [String], directory: URL)?
     @State private var input = ""
     @State private var preview: URL?
     @State private var previewSource: (pane: Pane, items: [URL])?
     @State private var previewKeyMonitor: Any?
     @Environment(\.openWindow) private var openWindow
     @State private var failure: String?
+    @State private var canForgetUndo = false
     @State private var busy = false
     @State private var copyStatus: (names: [String], destination: URL, progress: FileCopyProgress, fromDevice: Bool)?
     @State private var copyControl: CopyControl?
     @State private var copyTask: Task<Void, Never>?
     @State private var copyPaused = false
     @State private var copyCancelling = false
+    @State private var fileClipboard = FileClipboard()
+    @State private var undoHistory: [(title: String, steps: [FileUndoStep])] = []
     @FocusState private var focus: Bool?
 
     private var active: Pane { rightActive ? right : left }
@@ -101,10 +156,7 @@ struct Commander: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HSplitView {
-                pane(left, rightSide: false)
-                pane(right, rightSide: true)
-            }
+            panes
             Divider()
             HStack(spacing: 0) {
                 ForEach(Array(Command.allCases.prefix(7).enumerated()), id: \.offset) { index, action in
@@ -123,6 +175,12 @@ struct Commander: View {
                 }
             }
         }
+        .background(FileUndoShortcut {
+            guard let command = fileUndoCommand else { return false }
+            command.perform()
+            return true
+        })
+        .focusedSceneValue(\.fileUndo, fileUndoCommand)
         .toolbar {
             ToolbarItemGroup {
                 Button("Обновить", systemImage: "arrow.clockwise") { refresh() }.keyboardShortcut("r")
@@ -140,6 +198,13 @@ struct Commander: View {
                 Toggle(isOn: Binding(get: { active.hidden }, set: { active.hidden = $0; active.load() })) {
                     Label("Скрытые файлы", systemImage: "eye.slash")
                 }.keyboardShortcut(".", modifiers: [.command, .shift]).disabled(deviceSide == rightActive)
+                Button(singlePane ? "Показать две панели" : "Показать одну панель",
+                       systemImage: singlePane ? "rectangle.split.2x1" : "rectangle") {
+                    if singlePane { splitRatio = 0.5 }
+                    singlePane.toggle()
+                    activate(rightActive)
+                }
+                .help(singlePane ? "Показать две панели" : "Показать одну панель")
             }
         }
         .disabled(busy)
@@ -182,8 +247,20 @@ struct Commander: View {
                 stopMonitoringPreviewKeys()
             }
         }
-        .sheet(item: $prompt, onDismiss: { activate(rightActive) }) { action in
-            if action == .extract, let source = active.selectedArchive {
+        .sheet(item: $prompt, onDismiss: {
+            pendingCopy = nil
+            activate(rightActive)
+        }) { action in
+            if action == .copy, let request = pendingCopy {
+                CopyDialog(names: request.names, directory: request.directory) { directory in
+                    prompt = nil
+                    guard Set(request.items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
+                        failure = "Выбранные файлы больше недоступны."
+                        return
+                    }
+                    startCopy(request.urls, items: request.items, names: request.names, to: directory)
+                }
+            } else if action == .extract, let source = active.selectedArchive {
                 ExtractionDialog(source: source) { target, password in
                     prompt = nil
                     execute { try ArchiveExtraction.extract(source, to: target, password: password) }
@@ -198,8 +275,13 @@ struct Commander: View {
             }
         }
         .alert("Не удалось выполнить операцию", isPresented: Binding(
-            get: { failure != nil }, set: { if !$0 { failure = nil } }
-        )) { Button("Закрыть") {} } message: { Text(failure ?? "") }
+            get: { failure != nil }, set: { if !$0 { failure = nil; canForgetUndo = false } }
+        )) {
+            Button("Закрыть", role: .cancel) {}
+            if canForgetUndo {
+                Button("Забыть эту операцию", role: .destructive) { _ = undoHistory.popLast() }
+            }
+        } message: { Text(failure ?? "") }
         .onAppear {
             refresh()
             focus = deviceSide == rightActive ? nil : rightActive
@@ -218,6 +300,63 @@ struct Commander: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !busy && prompt == nil { refresh() }
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { notification in
+            guard let volume = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
+            left.volumeDidUnmount(volume)
+            right.volumeDidUnmount(volume)
+        }
+    }
+
+    private var panes: some View {
+        GeometryReader { geometry in
+            let dividerWidth: CGFloat = 7
+            let available = max(0, geometry.size.width - dividerWidth)
+            let leftWidth = Self.splitWidth(available * splitRatio, available: available)
+            HStack(spacing: 0) {
+                if !singlePane || !rightActive {
+                    pane(left, rightSide: false, width: singlePane ? geometry.size.width : leftWidth)
+                }
+                if !singlePane {
+                    Color(nsColor: .windowBackgroundColor)
+                        .overlay { Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1) }
+                        .frame(width: dividerWidth)
+                        .contentShape(Rectangle())
+                        .onHover { ($0 ? NSCursor.resizeLeftRight : NSCursor.arrow).set() }
+                        .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("panes")).onChanged { drag in
+                            guard available > 0 else { return }
+                            splitRatio = Self.splitWidth(drag.location.x - dividerWidth / 2, available: available) / available
+                        })
+                        .accessibilityLabel("Разделитель панелей")
+                        .accessibilityAdjustableAction { direction in
+                            guard available > 0 else { return }
+                            switch direction {
+                            case .increment: splitRatio = Self.splitWidth(leftWidth + 20, available: available) / available
+                            case .decrement: splitRatio = Self.splitWidth(leftWidth - 20, available: available) / available
+                            @unknown default: break
+                            }
+                        }
+                }
+                if !singlePane || rightActive {
+                    pane(right, rightSide: true, width: singlePane ? geometry.size.width : available - leftWidth)
+                }
+            }
+            .coordinateSpace(name: "panes")
+            .background {
+                if !singlePane {
+                    PaneActivation(leftWidth: leftWidth, dividerWidth: dividerWidth) { rightSide in
+                        if rightActive != rightSide { activate(rightSide) }
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                }
+            }
+        }
+    }
+
+    private static let minimumPaneWidth: CGFloat = 415
+
+    private static func splitWidth(_ suggested: CGFloat, available: CGFloat) -> CGFloat {
+        let minimum = min(minimumPaneWidth, available / 2)
+        return min(max(suggested, minimum), available - minimum)
     }
 
     private func stopMonitoringPreviewKeys() {
@@ -243,14 +382,14 @@ struct Commander: View {
         return indices.contains(next) ? next : nil
     }
 
-    private func pane(_ model: Pane, rightSide: Bool) -> some View {
+    private func pane(_ model: Pane, rightSide: Bool, width: CGFloat) -> some View {
         let media = deviceSide == rightSide
             ? DeviceMediaView(catalog: deviceCatalog, selection: $deviceSelection, activate: { activate(rightSide) })
             : nil
         return Browser(model: model, active: rightActive == rightSide, focus: $focus, side: rightSide,
                 previewedItem: previewSource?.pane === model ? preview : nil,
                 activate: { activate(rightSide) },
-                swap: { activate(!rightSide) },
+                swap: singlePane ? nil : { activate(!rightSide) },
                 open: { entry in
                     if entry.folder { model.load(entry.id) }
                     else if model.readOnly { model.error = "В архиве доступен только просмотр списка файлов." }
@@ -263,6 +402,7 @@ struct Commander: View {
                     guard prompt == nil, !busy, available(.trash) else { return }
                     submit(.trash)
                 },
+                clipboard: { handleClipboard($0, in: model) },
                 showDeviceMedia: {
                     let wasHidden = deviceSide == nil
                     if deviceSide != rightSide { deviceSelection.removeAll() }
@@ -276,10 +416,12 @@ struct Commander: View {
                     deviceCatalog.hide()
                     activate(rightSide)
                 })
-            .frame(minWidth: 415, maxWidth: .infinity)
+            .frame(minWidth: Self.minimumPaneWidth, maxWidth: .infinity)
+            .frame(width: width)
     }
 
     private func activate(_ rightSide: Bool) {
+        guard !singlePane || rightActive == rightSide else { return }
         rightActive = rightSide
         // The native device table takes focus on mouse-down; clearing it here can consume the first click.
         if deviceSide != rightSide { focus = rightSide }
@@ -297,7 +439,7 @@ struct Commander: View {
         case .rename, .preview: active.selection.count == 1
         case .edit: active.selection.count == 1 && active.selected.first?.folder == false
         case .copy: !active.selected.isEmpty
-        case .move: deviceSide == nil && !other.readOnly && !active.selection.isEmpty && active.location != other.location
+        case .move: !singlePane && deviceSide == nil && !other.readOnly && !active.selection.isEmpty && active.location != other.location
         case .trash, .archive: !active.selection.isEmpty
         case .extract: active.selectedArchive != nil
         default: true
@@ -341,51 +483,69 @@ struct Commander: View {
         let items = fromDevice ? selectedDeviceFiles : []
         let entries = fromDevice ? [] : active.selected
         let names = fromDevice ? items.map(\.name) : entries.map(\.name)
-        let otherIsFolder = (fromDevice || deviceSide == nil) && !other.readOnly
-        let panel = NSOpenPanel()
-        panel.title = "Куда скопировать файлы?"
-        if names.count == 1, let name = names.first {
-            panel.message = "Будет скопировано: \(name)"
-        } else {
-            panel.message = "Выбрано объектов: \(names.count)"
-            let summary = NSHostingView(rootView: ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(names.indices, id: \.self) { index in
-                        Text(verbatim: names[index])
-                            .lineLimit(1).truncationMode(.middle)
-                            .help(names[index])
-                    }
+        let otherIsFolder = !singlePane && (fromDevice || deviceSide == nil) && !other.readOnly
+        let directory = otherIsFolder ? other.location :
+            (active.readOnly ? FileManager.default.homeDirectoryForCurrentUser : active.location)
+        pendingCopy = (entries.map(\.id), items, names, directory)
+        prompt = .copy
+    }
+
+    private func handleClipboard(_ action: FilePointer.ClipboardAction, in pane: Pane) {
+        guard !busy, prompt == nil, !deviceActive, !pane.readOnly, !pane.loading else { NSSound.beep(); return }
+        switch action {
+        case .copy, .cut:
+            let urls = pane.selected.map(\.id)
+            guard !urls.isEmpty else { NSSound.beep(); return }
+            do { try fileClipboard.write(urls, cut: action == .cut) }
+            catch { failure = error.localizedDescription }
+        case .paste:
+            guard let contents = fileClipboard.read() else { NSSound.beep(); return }
+            let directory = pane.location
+            if contents.cut {
+                moveFromClipboard(contents, to: directory)
+            } else {
+                startCopy(contents.urls, items: [], names: contents.urls.map(\.lastPathComponent), to: directory)
+            }
+        }
+    }
+
+    private func moveFromClipboard(_ contents: FileClipboard.Contents, to directory: URL) {
+        let undo = FileUndoLog()
+        busy = true
+        Task {
+            let (remaining, moveError) = await Task.detached { () -> ([URL], String?) in
+                let move = FileAction.move(directory)
+                for (index, url) in contents.urls.enumerated() {
+                    do { try move.run([url], undo: undo) }
+                    catch { return (Array(contents.urls[index...]), error.localizedDescription) }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(6)
-            })
-            summary.frame.size = NSSize(width: 400, height: CGFloat(min(names.count, 5)) * 22 + 12)
-            panel.accessoryView = summary
-            panel.isAccessoryViewDisclosed = true
+                return ([], nil)
+            }.value
+            recordUndo("Отменить перемещение", undo)
+            failure = moveError
+            do { try fileClipboard.finishMove(contents, remaining: remaining) }
+            catch { failure = [moveError, error.localizedDescription].compactMap { $0 }.joined(separator: "\n") }
+            busy = false
+            refresh()
         }
-        panel.prompt = "Копировать сюда"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = otherIsFolder ? other.location : (fromDevice ? nil : active.location)
-        guard panel.runModal() == .OK else { return }
-        guard let directory = panel.url else {
-            failure = "Не удалось определить выбранную папку."
-            return
-        }
-        guard !fromDevice || Set(items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
-            failure = "Выбранные файлы больше недоступны."
-            return
+    }
+
+    private func startCopy(_ urls: [URL], items: [DeviceFile], names: [String], to directory: URL) {
+        let fromDevice = !items.isEmpty
+        let resolve: CopyConflict.Resolve = { target, canReplace in
+            await Self.copyConflictDecision(for: target, canReplace: canReplace)
         }
         func report(_ progress: FileCopyProgress) {
             copyStatus = (names, directory, progress, fromDevice)
         }
         let control = CopyControl()
+        let undo = FileUndoLog()
         copyControl = control
         busy = true
         report(FileCopyProgress(index: 0, fraction: nil))
         copyTask = Task {
             defer {
+                recordUndo("Отменить копирование", undo)
                 copyStatus = nil
                 copyControl = nil
                 copyTask = nil
@@ -396,22 +556,25 @@ struct Commander: View {
             }
             do {
                 if fromDevice {
-                    let result = try await deviceCatalog.copy(items, to: directory, control: control, progress: report)
+                    let result = try await deviceCatalog.copy(items, to: directory, control: control,
+                                                              resolveConflict: resolve, undo: undo, progress: report)
                     deviceSelection.subtract(result.copied)
                     if !result.failures.isEmpty {
                         let shown = result.failures.prefix(5).joined(separator: "\n")
                         let remaining = result.failures.count - min(5, result.failures.count)
                         let more = remaining > 0 ? "\nЕщё не скопировано: \(remaining)." : ""
-                        let skipped = items.count - result.copied.count - result.failures.count
-                        let stopped = skipped > 0 ? "\nНе обработано после остановки: \(skipped)." : ""
-                        failure = "Скопировано: \(result.copied.count) из \(items.count).\n\n\(shown)\(more)\(stopped)"
+                        let skipped = result.skipped > 0 ? "\nПропущено: \(result.skipped)." : ""
+                        let unprocessed = items.count - result.copied.count - result.skipped - result.failures.count
+                        let stopped = unprocessed > 0 ? "\nНе обработано после остановки: \(unprocessed)." : ""
+                        failure = "Скопировано: \(result.copied.count) из \(items.count).\n\n\(shown)\(more)\(skipped)\(stopped)"
                     }
                 } else {
-                    let urls = entries.map(\.id)
                     let (updates, continuation) = AsyncStream<FileCopyProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
                     let worker = Task.detached(priority: .userInitiated) {
                         defer { continuation.finish() }
-                        try FileAction.copy(directory).run(urls, copyControl: control) { continuation.yield($0) }
+                        try await CopyConflict.copy(urls, to: directory, control: control, resolve: resolve, undo: undo) {
+                            continuation.yield($0)
+                        }
                     }
                     for await update in updates { report(update) }
                     try await worker.value
@@ -421,6 +584,26 @@ struct Commander: View {
                 failure = error.localizedDescription
             }
         }
+    }
+
+    private static func copyConflictDecision(for target: URL, canReplace: Bool) -> CopyConflict.Decision {
+        let alert = NSAlert()
+        alert.messageText = "В папке назначения уже есть «\(target.lastPathComponent)»"
+        alert.informativeText = canReplace
+            ? "Можно заменить существующий объект или сохранить копию под новым именем. При замене папки содержимое не объединяется."
+            : "Существующий объект нельзя заменить. Можно сохранить копию под новым именем."
+        var decisions: [CopyConflict.Decision] = []
+        func add(_ title: String, _ decision: CopyConflict.Decision) -> NSButton {
+            decisions.append(decision)
+            return alert.addButton(withTitle: title)
+        }
+        _ = add("Оставить оба", .keepBoth)
+        _ = add("Оставить оба для всех", .keepBothAll)
+        if canReplace { _ = add("Заменить", .replace) }
+        add("Пропустить", .skip).keyEquivalent = "\u{1b}"
+        _ = add("Пропустить все", .skipAll)
+        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return decisions.indices.contains(index) ? decisions[index] : .skip
     }
 
     private func dialog(_ action: Command) -> some View {
@@ -469,10 +652,50 @@ struct Commander: View {
         case .copy, .preview, .edit, .archive, .extract: return
         }
         let urls = active.selected.map(\.id)
-        execute(onSuccess: {
-            if command == .trash && !urls.isEmpty { Self.playTrashSound() }
+        let undo = FileUndoLog()
+        execute(onCompletion: {
+            switch command {
+            case .move: recordUndo("Отменить перемещение", undo)
+            case .trash:
+                recordUndo("Отменить удаление", undo)
+                if !undo.steps.isEmpty { Self.playTrashSound() }
+            default: break
+            }
         }) {
-            try operation.run(urls)
+            try operation.run(urls, undo: undo)
+        }
+    }
+
+    private var fileUndoCommand: FileUndoCommand? {
+        guard !busy, prompt == nil, failure == nil, preview == nil, let batch = undoHistory.last else { return nil }
+        return FileUndoCommand(title: batch.title, perform: undoFiles)
+    }
+
+    private func recordUndo(_ title: String, _ log: FileUndoLog) {
+        let steps = log.steps
+        guard !steps.isEmpty else { return }
+        undoHistory.append((title, steps))
+    }
+
+    private func undoFiles() {
+        guard fileUndoCommand != nil, let batch = undoHistory.last else { return }
+        busy = true
+        Task {
+            let (remaining, error) = await Task.detached(priority: .userInitiated) { () -> (Int, String?) in
+                for index in batch.steps.indices.reversed() {
+                    do { try batch.steps[index].undo() }
+                    catch { return (index + 1, error.localizedDescription) }
+                }
+                return (0, nil)
+            }.value
+            undoHistory.removeLast()
+            if remaining > 0 { undoHistory.append((batch.title, Array(batch.steps.prefix(remaining)))) }
+            if let error {
+                canForgetUndo = true
+                failure = "Не отменено объектов: \(remaining).\n\n\(error)"
+            }
+            busy = false
+            refresh()
         }
     }
 
@@ -491,13 +714,13 @@ struct Commander: View {
         }
     }
 
-    private func execute(onSuccess: (@MainActor () -> Void)? = nil, _ work: @escaping @Sendable () throws -> Void) {
+    private func execute(onCompletion: (@MainActor () -> Void)? = nil, _ work: @escaping @Sendable () throws -> Void) {
         busy = true
         Task {
             do {
                 try await Task.detached(priority: .userInitiated, operation: work).value
-                onSuccess?()
             } catch { failure = error.localizedDescription }
+            onCompletion?()
             busy = false
             refresh()
         }

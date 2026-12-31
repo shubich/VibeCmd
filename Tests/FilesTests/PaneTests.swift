@@ -5,6 +5,90 @@ import Files
 @testable import VibeCmd
 
 final class PaneTests: XCTestCase {
+    @MainActor
+    func testPaneActivationUsesDraggedSplitAndIgnoresCommandBars() {
+        let panes = CGRect(x: 0, y: 0, width: 1207, height: 600)
+        func side(_ x: CGFloat, _ y: CGFloat) -> Bool? {
+            PaneActivation.rightSide(at: CGPoint(x: x, y: y), in: panes, leftWidth: 730, dividerWidth: 7)
+        }
+        XCTAssertEqual(side(700, 300), false)
+        XCTAssertEqual(side(737, 300), true)
+        XCTAssertNil(side(733, 300))
+        XCTAssertNil(side(1000, 620))
+        XCTAssertNil(side(1000, -10))
+    }
+
+    func testEjectIsUnavailableForSystemRootAndOrdinaryDirectories() {
+        XCTAssertFalse(Browser.isEjectableVolume(URL(fileURLWithPath: "/", isDirectory: true)))
+        XCTAssertFalse(Browser.isEjectableVolume(FileManager.default.temporaryDirectory))
+    }
+
+    @MainActor
+    func testUnmountReturnsPaneToTheMountParent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let volume = root.appendingPathComponent("USB", isDirectory: true)
+        let child = volume.appendingPathComponent("Photos", isDirectory: true)
+        let key = UUID().uuidString
+        let pane = Pane(key, grid: false)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        defer {
+            UserDefaults.standard.removeObject(forKey: key)
+            try? FileManager.default.removeItem(at: root)
+        }
+        pane.load(child)
+        while pane.loading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(pane.location, child)
+
+        try FileManager.default.removeItem(at: volume)
+        pane.volumeDidUnmount(volume)
+        while pane.loading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(pane.location, root)
+        XCTAssertNil(pane.error)
+    }
+
+    @MainActor
+    func testCutRetainsUnmovedFilesAndClearsAfterSuccess() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let first = URL(fileURLWithPath: "/a file")
+        let second = URL(fileURLWithPath: "/a folder", isDirectory: true)
+        var clipboard = FileClipboard()
+
+        try clipboard.write([first, second], cut: true, to: board)
+        let cut = try XCTUnwrap(clipboard.read(from: board))
+        XCTAssertEqual(cut.urls, [first, second])
+        XCTAssertTrue(cut.cut)
+
+        try clipboard.finishMove(cut, remaining: [second], on: board)
+        let remainder = try XCTUnwrap(clipboard.read(from: board))
+        XCTAssertEqual(remainder.urls, [second])
+        XCTAssertTrue(remainder.cut)
+
+        try clipboard.finishMove(remainder, remaining: [], on: board)
+        XCTAssertNil(clipboard.read(from: board))
+    }
+
+    @MainActor
+    func testExternalClipboardWriteCancelsCutWithoutClearingTheNewContents() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let file = URL(fileURLWithPath: "/a file")
+        var clipboard = FileClipboard()
+        try clipboard.write([file], cut: true, to: board)
+        let old = try XCTUnwrap(clipboard.read(from: board))
+
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([file as NSURL]))
+        try clipboard.finishMove(old, remaining: [], on: board)
+        let replacement = try XCTUnwrap(clipboard.read(from: board))
+        XCTAssertEqual(replacement.urls, [file])
+        XCTAssertFalse(replacement.cut)
+
+        board.clearContents()
+        XCTAssertTrue(board.setString(file.path, forType: .string))
+        XCTAssertNil(clipboard.read(from: board))
+    }
+
     func testBackspaceTrashesWithoutConfirmationOnlyWithCommandAndWritableSelection() {
         typealias Action = FilePointer.BackspaceAction
         XCTAssertEqual(Action(modifiers: .command, hasSelection: true, readOnly: false), .trashImmediately)

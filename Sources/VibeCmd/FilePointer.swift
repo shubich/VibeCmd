@@ -29,6 +29,7 @@ struct FilePointer: NSViewRepresentable {
     let isListFocused: () -> Bool
     let trashSelection: () -> Void
     let trashImmediately: () -> Void
+    let clipboard: (ClipboardAction) -> Void
     let open: (Entry) -> Void
     let menu: (Entry?) -> NSMenu?
 
@@ -41,6 +42,16 @@ struct FilePointer: NSViewRepresentable {
     func updateNSView(_ view: Surface, context: Context) {
         view.pointer = self
         view.enabled = context.environment.isEnabled
+    }
+
+    enum ClipboardAction: String {
+        case copy = "c", cut = "x", paste = "v"
+
+        init?(_ event: NSEvent) {
+            guard let action = Self(rawValue: event.characters?.lowercased() ?? "") ??
+                Self(rawValue: event.charactersIgnoringModifiers?.lowercased() ?? "") else { return nil }
+            self = action
+        }
     }
 
     enum BackspaceAction {
@@ -91,6 +102,10 @@ struct FilePointer: NSViewRepresentable {
                 else { return event }
 
                 let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                if modifiers == .command, window.attachedSheet == nil, let action = ClipboardAction(event) {
+                    if !event.isARepeat { pointer.clipboard(action) }
+                    return nil
+                }
                 if modifiers == .command,
                    event.characters?.lowercased() == "a" || event.charactersIgnoringModifiers?.lowercased() == "a" {
                     pointer.model.selectAllVisible()

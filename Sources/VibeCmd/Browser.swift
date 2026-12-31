@@ -10,11 +10,12 @@ struct Browser: View {
     let side: Bool
     let previewedItem: URL?
     let activate: () -> Void
-    let swap: () -> Void
+    let swap: (() -> Void)?
     let open: (Entry) -> Void
     let properties: (Entry) -> Void
     let perform: (Command) -> Void
     let trashImmediately: () -> Void
+    let clipboard: (FilePointer.ClipboardAction) -> Void
     let showDeviceMedia: () -> Void
     let deviceMedia: DeviceMediaView?
     let hideDeviceMedia: () -> Void
@@ -39,7 +40,6 @@ struct Browser: View {
             else { fileContents }
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .background(PaneActivation { if !active { activate() } }.allowsHitTesting(false))
         .onAppear { updateVolumes() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in updateVolumes() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in updateVolumes() }
@@ -132,12 +132,12 @@ struct Browser: View {
                 }
                 Button("Все тома") { selectFolder(URL(fileURLWithPath: "/Volumes")) }
                 Divider()
-                Button("Фото с iPhone / iPad…", systemImage: "iphone", action: showDeviceMedia)
+                Button("Фото и видео с USB-устройства…", systemImage: "camera", action: showDeviceMedia)
             } label: { Image(systemName: "externaldrive") }
                 .menuStyle(.borderlessButton).fixedSize().help("Папки и диски")
             if deviceMedia != nil {
                 Button("Вернуться к папке", systemImage: "chevron.left", action: hideDeviceMedia)
-                Label("Фото с iPhone / iPad", systemImage: "iphone")
+                Label("Фото и видео с USB-устройства", systemImage: "camera")
                     .labelStyle(.titleAndIcon).fontWeight(.semibold)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
@@ -197,31 +197,39 @@ struct Browser: View {
         let menu = NSMenu()
         guard let entry else {
             model.replaceSelection([])
-            guard !model.readOnly else { return nil }
+            let directory = model.location
+            if model.readOnly {
+                menu.addItem(copyPathItem(for: directory))
+                return menu
+            }
             for action in [Command.create, .createText] {
                 let item = FileMenuItem(action.rawValue) { perform(action) }
                 item.image = NSImage(systemSymbolName: action.icon, accessibilityDescription: nil)
                 menu.addItem(item)
             }
             menu.addItem(.separator())
-            let directory = model.location
             menu.addItem(FileMenuItem("Свойства") { properties(Entry(directory: directory)) })
             menu.addItem(FileMenuItem("Показать в Finder") {
                 if !NSWorkspace.shared.open(directory) {
                     model.error = "Не удалось открыть папку в Finder: \(directory.path)"
                 }
             })
+            menu.addItem(copyPathItem(for: directory))
+            addEjectItem(to: menu, for: directory)
             return menu
         }
         model.selectContext(entry.id)
         if model.readOnly {
             if entry.folder { menu.addItem(FileMenuItem("Открыть") { open(entry) }) }
             menu.addItem(FileMenuItem("На уровень выше") { up() })
+            menu.addItem(copyPathItem(for: entry.id))
             return menu
         }
         menu.addItem(FileMenuItem("Открыть") { open(entry) })
         menu.addItem(FileMenuItem("Свойства") { properties(entry) })
         menu.addItem(FileMenuItem("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.id]) })
+        menu.addItem(copyPathItem(for: entry.id))
+        if entry.folder { addEjectItem(to: menu, for: entry.id) }
         menu.addItem(.separator())
         let archiveAction: Command = model.selectedArchive == nil ? .archive : .extract
         for action in [Command.rename, .preview, .copy, .move, archiveAction, .trash] {
@@ -233,6 +241,40 @@ struct Browser: View {
             menu.addItem(item)
         }
         return menu
+    }
+
+    nonisolated static func isEjectableVolume(_ url: URL) -> Bool {
+        guard let info = try? url.resourceValues(forKeys: [.isVolumeKey, .isSymbolicLinkKey,
+                                                          .volumeIsRemovableKey, .volumeIsEjectableKey]),
+              info.isVolume == true, info.isSymbolicLink == false else { return false }
+        return info.volumeIsRemovable == true || info.volumeIsEjectable == true
+    }
+
+    private func addEjectItem(to menu: NSMenu, for url: URL) {
+        guard Self.isEjectableVolume(url) else { return }
+        let item = FileMenuItem("Извлечь") {
+            let volume = URL(fileURLWithPath: url.path, isDirectory: true)
+            guard Self.isEjectableVolume(volume) else {
+                model.error = "Том «\(url.lastPathComponent)» больше недоступен для извлечения."
+                return
+            }
+            do { try NSWorkspace.shared.unmountAndEjectDevice(at: volume) }
+            catch { model.error = "Не удалось извлечь «\(volume.lastPathComponent)»: \(error.localizedDescription)" }
+        }
+        item.image = NSImage(systemSymbolName: "eject", accessibilityDescription: nil)
+        menu.addItem(item)
+    }
+
+    private func copyPathItem(for url: URL) -> NSMenuItem {
+        let item = FileMenuItem("Копировать путь") {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            if !pasteboard.setString(url.path, forType: .string) {
+                model.error = "Не удалось скопировать путь в буфер обмена."
+            }
+        }
+        item.image = NSImage(systemSymbolName: "link", accessibilityDescription: nil)
+        return item
     }
 
     private func contents(_ items: [Entry], columns: Int, height: CGFloat) -> some View {
@@ -263,7 +305,7 @@ struct Browser: View {
                         FilePointer(layout: FileFrames(frames: anchors.mapValues { geometry[$0] }),
                                     model: model, activate: activate, isListFocused: { active && focus.wrappedValue == side },
                                     trashSelection: { perform(.trash) }, trashImmediately: trashImmediately,
-                                    open: open, menu: menu)
+                                    clipboard: clipboard, open: open, menu: menu)
                     }
                 }
             }
@@ -282,7 +324,9 @@ struct Browser: View {
             .focusable().focused(focus, equals: side).focusEffectDisabled()
             .onKeyPress(phases: [.down, .repeat]) { key in
                 switch key.key {
-                case .tab: swap()
+                case .tab:
+                    guard let swap else { return .ignored }
+                    swap()
                 case .return: if let item = model.selected.first { open(item) }
                 case .space: perform(.preview)
                 case .deleteForward:
@@ -331,18 +375,38 @@ struct Browser: View {
     }
 }
 
-private struct PaneActivation: NSViewRepresentable {
-    let activate: () -> Void
+struct PaneActivation: NSViewRepresentable {
+    let leftWidth: CGFloat
+    let dividerWidth: CGFloat
+    let activate: (Bool) -> Void
+
+    static func rightSide(at point: CGPoint, in bounds: CGRect, leftWidth: CGFloat, dividerWidth: CGFloat) -> Bool? {
+        guard bounds.contains(point) else { return nil }
+        let x = point.x - bounds.minX
+        if x < leftWidth { return false }
+        if x >= leftWidth + dividerWidth { return true }
+        return nil
+    }
 
     func makeNSView(context: Context) -> Surface { Surface() }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Surface, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func updateNSView(_ view: Surface, context: Context) {
+        view.leftWidth = leftWidth
+        view.dividerWidth = dividerWidth
         view.activate = context.environment.isEnabled ? activate : nil
     }
 
     final class Surface: NSView {
-        var activate: (() -> Void)?
+        var leftWidth: CGFloat = 0
+        var dividerWidth: CGFloat = 0
+        var activate: ((Bool) -> Void)?
         private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -352,10 +416,13 @@ private struct PaneActivation: NSViewRepresentable {
             }
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-                if let self, let window = self.window, event.window === window,
-                   self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)) {
-                    self.activate?()
-                }
+                guard let self, let window = self.window, event.window === window, window.attachedSheet == nil,
+                      window.contentLayoutRect.contains(event.locationInWindow),
+                      let side = PaneActivation.rightSide(at: self.convert(event.locationInWindow, from: nil),
+                                                          in: self.bounds, leftWidth: self.leftWidth,
+                                                          dividerWidth: self.dividerWidth)
+                else { return event }
+                self.activate?(side)
                 return event
             }
         }

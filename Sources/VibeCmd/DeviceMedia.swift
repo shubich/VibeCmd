@@ -11,11 +11,12 @@ struct DeviceFile: Identifiable {
 
 struct DeviceCopyResult {
     var copied: Set<ObjectIdentifier> = []
+    var skipped = 0
     var failures: [String] = []
 }
 
 struct DeviceRequestTimeout: LocalizedError {
-    var errorDescription: String? { "Устройство перестало отвечать. Разблокируйте iPhone или подключите его заново." }
+    var errorDescription: String? { "Устройство перестало отвечать. Разблокируйте его или подключите заново." }
 }
 
 enum DeviceRequest {
@@ -182,7 +183,7 @@ final class DeviceCatalog: NSObject {
             return
         }
         close()
-        failure = "Не удалось открыть устройство: \(error.localizedDescription). Разблокируйте его и подтвердите доверие к Mac."
+        failure = "Не удалось открыть устройство: \(error.localizedDescription). Разблокируйте его и разрешите доступ по USB."
     }
 
     func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {
@@ -218,6 +219,8 @@ final class DeviceCatalog: NSObject {
     func cameraDevice(_ camera: ICCameraDevice, didReceiveMetadata metadata: [AnyHashable: Any]?, for item: ICCameraItem, error: Error?) {}
 
     func copy(_ items: [DeviceFile], to directory: URL, control: CopyControl? = nil,
+              resolveConflict: @escaping CopyConflict.Resolve,
+              undo: FileUndoLog,
               progress: ((FileCopyProgress) -> Void)? = nil) async throws -> DeviceCopyResult {
         guard copyDestination == nil else { throw CocoaError(.fileWriteUnknown) }
         guard let camera = current else { throw CocoaError(.fileReadNoSuchFile) }
@@ -235,9 +238,10 @@ final class DeviceCatalog: NSObject {
             catch { Logger(subsystem: "local.vibecmd.app", category: "DeviceMedia").error("Import cleanup: \(error.localizedDescription)") }
         }
         var result = DeviceCopyResult()
+        var conflicts = CopyConflict(resolve: resolveConflict)
         for (index, item) in items.enumerated() {
             do {
-                while control?.isPaused == true { try await Task.sleep(for: .milliseconds(100)) }
+                try await control?.waitUntilRunning()
                 try Task.checkCancellation()
             } catch is CancellationError {
                 break
@@ -251,15 +255,18 @@ final class DeviceCatalog: NSObject {
                     { report(FileCopyProgress(index: index, fraction: $0)) }
                 })
                 try Task.checkCancellation()
-                try FileAction.move(directory).run([file])
-                result.copied.insert(item.id)
+                if try await conflicts.publish(file, to: directory, control: control, undo: undo) {
+                    result.copied.insert(item.id)
+                } else {
+                    result.skipped += 1
+                }
                 progress?(FileCopyProgress(index: index, fraction: 1))
-            } catch where Task.isCancelled {
+            } catch where error is CancellationError || Task.isCancelled {
                 camera.cancelDownload()
                 break
             } catch {
                 let detail = (error as? ICReturn)?.code == .downloadFailed
-                    ? "iPhone не отдал файл по USB (−9934)."
+                    ? "Устройство не отдало файл по USB (−9934)."
                     : error.localizedDescription
                 result.failures.append("\(item.name): \(detail)")
                 if error is DeviceRequestTimeout {
@@ -338,9 +345,9 @@ struct DeviceMediaView: View {
         } else if catalog.current == nil || catalog.restricted {
             ContentUnavailableView(catalog.restricted ? "Устройство заблокировано" : "Выберите устройство",
                                    systemImage: "iphone",
-                                   description: Text("Подключите iPhone или iPad по USB, разблокируйте его и подтвердите «Доверять этому компьютеру?»."))
+                                   description: Text("Подключите и разблокируйте устройство. На Android выберите «Передача файлов» в настройках USB. На iPhone или iPad подтвердите доверие к Mac."))
         } else if !catalog.ready {
-            ProgressView("Загрузка списка… Если нужно, разблокируйте устройство и подтвердите доверие к Mac.")
+            ProgressView("Загрузка списка… Если нужно, разблокируйте устройство и разрешите доступ по USB.")
         } else if catalog.files.isEmpty {
             ContentUnavailableView("Нет доступных фото и видео", systemImage: "photo.on.rectangle")
         } else {

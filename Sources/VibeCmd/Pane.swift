@@ -124,6 +124,17 @@ final class Pane {
         load(place.url, direction: direction, archive: place.archive)
     }
 
+    func volumeDidUnmount(_ volume: URL) {
+        let mount = volume.standardizedFileURL
+        let parent = mount.deletingLastPathComponent()
+        let current = location.standardizedFileURL.path
+        if current == mount.path || current.hasPrefix(mount.path + "/") {
+            load(parent)
+        } else if current == parent.path {
+            load()
+        }
+    }
+
     func load(_ destination: URL? = nil, direction: Direction = .normal, archive: URL? = nil) {
         let url = destination ?? location
         let current = archiveIndex?.root

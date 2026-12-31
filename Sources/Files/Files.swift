@@ -111,6 +111,18 @@ public final class CopyControl: @unchecked Sendable {
             if cancelled { throw CancellationError() }
         }
     }
+
+    public func waitUntilRunning() async throws {
+        while true {
+            try Task.checkCancellation()
+            let isPaused = try condition.withLock {
+                if cancelled { throw CancellationError() }
+                return paused
+            }
+            guard isPaused else { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
 }
 
 public enum FileAction: Sendable {
@@ -125,6 +137,7 @@ public enum FileAction: Sendable {
     }
 
     public func run(_ sources: [URL], copyControl: CopyControl? = nil,
+                    undo: FileUndoLog? = nil,
                     copyProgress: ((FileCopyProgress) -> Void)? = nil) throws {
         let fm = FileManager.default
         switch self {
@@ -162,13 +175,22 @@ public enum FileAction: Sendable {
                     } else {
                         try fm.copyItem(at: source, to: target)
                     }
+                } else if let undo {
+                    undo.append(try .move(source) {
+                        try fm.moveItem(at: source, to: target)
+                        return target
+                    })
                 } else {
                     try fm.moveItem(at: source, to: target)
                 }
             case .rename(let name):
                 try fm.moveItem(at: source, to: child(name, in: source.deletingLastPathComponent()))
             case .trash:
-                try fm.trashItem(at: source, resultingItemURL: nil)
+                if let undo {
+                    undo.append(try .move(source) { try FileUndoStep.trash(source) })
+                } else {
+                    try fm.trashItem(at: source, resultingItemURL: nil)
+                }
             case .create, .createText:
                 break
             }

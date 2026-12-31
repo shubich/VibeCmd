@@ -1,0 +1,153 @@
+import Darwin
+import Foundation
+
+public struct FileUndoStep: Sendable {
+    private struct Identity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let birthSeconds: Int
+        let birthNanoseconds: Int
+    }
+
+    private struct Stamp: Equatable, Sendable {
+        let identity: Identity
+        let mode: mode_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init(_ url: URL) throws {
+            var info = stat()
+            guard url.path.withCString({ lstat($0, &info) }) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
+            }
+            identity = Identity(device: info.st_dev, inode: info.st_ino,
+                                birthSeconds: info.st_birthtimespec.tv_sec, birthNanoseconds: info.st_birthtimespec.tv_nsec)
+            mode = info.st_mode
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        }
+    }
+
+    private struct Relocation: Sendable {
+        let item: URL
+        let original: URL
+        let identity: Identity
+        let parent: Identity
+
+        func validate() throws {
+            guard try Stamp(item).identity == identity else { throw changed(item) }
+            guard try parentIdentity(of: original) == parent else { throw changed(original.deletingLastPathComponent()) }
+        }
+
+        func restore() throws {
+            try validate()
+            try FileManager.default.moveItem(at: item, to: original)
+        }
+    }
+
+    private enum Change: Sendable {
+        case move(Relocation)
+        case copy(item: URL, snapshot: [String: Stamp], replaced: Relocation?)
+    }
+
+    private let change: Change
+
+    static func move(_ original: URL, using operation: () throws -> URL) throws -> Self {
+        Self(change: .move(try relocate(original, using: operation)))
+    }
+
+    private static func relocate(_ original: URL, using operation: () throws -> URL) throws -> Relocation {
+        let parent = try parentIdentity(of: original)
+        let item = try operation()
+        return Relocation(item: item, original: original, identity: try Stamp(item).identity, parent: parent)
+    }
+
+    static func trash(_ source: URL) throws -> URL {
+        var url: NSURL?
+        try FileManager.default.trashItem(at: source, resultingItemURL: &url)
+        guard let url else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: source.path]) }
+        return url as URL
+    }
+
+    static func copyPublisher(for staged: URL) throws -> (URL, Bool) throws -> Self {
+        let snapshot = try snapshot(staged)
+        return { target, replacing in
+            let replaced = replacing ? try relocate(target) { try trash(target) } : nil
+            do { try FileManager.default.moveItem(at: staged, to: target) }
+            catch {
+                if let replaced { try rollback(after: error) { try replaced.restore() } }
+                throw error
+            }
+            return Self(change: .copy(item: target, snapshot: snapshot, replaced: replaced))
+        }
+    }
+
+    public func undo() throws {
+        let manager = FileManager.default
+        switch change {
+        case let .move(relocation):
+            try relocation.restore()
+        case let .copy(item, originalSnapshot, replaced):
+            guard try Self.snapshot(item) == originalSnapshot else { throw Self.changed(item) }
+            try replaced?.validate()
+            let removed = try Self.trash(item)
+            if let replaced {
+                do { try replaced.restore() }
+                catch {
+                    try Self.rollback(after: error) { try manager.moveItem(at: removed, to: item) }
+                    throw error
+                }
+            }
+        }
+    }
+
+    private static func parentIdentity(of item: URL) throws -> Identity {
+        try Stamp(item.deletingLastPathComponent().resolvingSymlinksInPath()).identity
+    }
+
+    private static func snapshot(_ url: URL) throws -> [String: Stamp] {
+        let root = try Stamp(url)
+        var stamps = ["": root]
+        guard root.mode & S_IFMT == S_IFDIR else { return stamps }
+        var scanError: Error?
+        guard let items = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [],
+                                                        errorHandler: { _, error in scanError = error; return false })
+        else { throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path]) }
+        for case let child as URL in items {
+            let relative = child.pathComponents.suffix(items.level).joined(separator: "/")
+            stamps[relative] = try Stamp(child)
+        }
+        if let scanError { throw scanError }
+        return stamps
+    }
+
+    private static func changed(_ url: URL) -> NSError {
+        NSError(domain: "VibeCmd.FileUndo", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "«\(url.lastPathComponent)» изменился после операции. Отмена не затронула его."
+        ])
+    }
+
+    private static func rollback(after error: Error, _ restore: () throws -> Void) throws {
+        do { try restore() }
+        catch let restoreError {
+            throw NSError(domain: "VibeCmd.FileUndo", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "\(error.localizedDescription)\nНе удалось вернуть объект из Корзины: \(restoreError.localizedDescription)"
+            ])
+        }
+    }
+}
+
+public final class FileUndoLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [FileUndoStep] = []
+
+    public init() {}
+
+    public func append(_ step: FileUndoStep) {
+        lock.withLock { entries.append(step) }
+    }
+
+    public var steps: [FileUndoStep] { lock.withLock { entries } }
+}

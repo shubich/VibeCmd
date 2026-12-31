@@ -14,6 +14,217 @@ final class FilesTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
     }
 
+    func testCopyConflictReplacesOnlyAfterConfirmation() async throws {
+        let destination = root.appendingPathComponent("copies")
+        let file = root.appendingPathComponent("photo.jpg")
+        let target = destination.appendingPathComponent(file.lastPathComponent)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        try Data([1]).write(to: file)
+        try Data([2]).write(to: target)
+
+        try await CopyConflict.copy([file], to: destination, control: CopyControl(), resolve: { existing, canReplace in
+            XCTAssertEqual(existing, target)
+            XCTAssertTrue(canReplace)
+            XCTAssertEqual(try? Data(contentsOf: existing), Data([2]))
+            return .replace
+        }, progress: { _ in })
+
+        XCTAssertEqual(try Data(contentsOf: target), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["photo.jpg"])
+    }
+
+    @MainActor
+    func testPausedPublishDoesNotBlockMainActorAndCanBeCancelled() async throws {
+        let staged = root.appendingPathComponent("photo.jpg")
+        let destination = root.appendingPathComponent("copies")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        try Data([1]).write(to: staged)
+        let control = CopyControl()
+        control.setPaused(true)
+        var conflict = CopyConflict(resolve: { _, _ in .skip })
+        let cancel = Task { @MainActor in control.cancel() }
+        let watchdog = Task.detached {
+            try await Task.sleep(for: .seconds(2))
+            control.setPaused(false)
+        }
+        defer { watchdog.cancel() }
+        do {
+            _ = try await conflict.publish(staged, to: destination, control: control)
+            XCTFail("Publishing should stop while paused")
+        } catch is CancellationError {
+            XCTAssertEqual(try Data(contentsOf: staged), Data([1]))
+        }
+        await cancel.value
+    }
+
+    func testKeepBothSkipsTakenNamesAndDoesNotOfferReplacingTheSource() async throws {
+        let file = root.appendingPathComponent("photo.jpg")
+        let second = root.appendingPathComponent("photo 2.jpg")
+        try Data([1]).write(to: file)
+        try Data([2]).write(to: second)
+
+        try await CopyConflict.copy([file], to: root, control: CopyControl(), resolve: { _, canReplace in
+            XCTAssertFalse(canReplace)
+            return .keepBoth
+        }, progress: { _ in })
+
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: second), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("photo 3.jpg")), Data([1]))
+    }
+
+    func testKeepBothAsksAgainAndKeepBothAllOnlyAffectsConflicts() async throws {
+        let destination = root.appendingPathComponent("copies")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let conflicts = ["first", "second", "third"]
+        let sources = try (conflicts + ["unique"]).map { name in
+            let source = root.appendingPathComponent("\(name).txt")
+            try Data([1]).write(to: source)
+            return source
+        }
+        for name in conflicts { try Data([2]).write(to: destination.appendingPathComponent("\(name).txt")) }
+        try Data([3]).write(to: destination.appendingPathComponent("third 2.txt"))
+
+        let secondPrompt = expectation(description: "Keeping both once still prompts for the next conflict")
+        try await CopyConflict.copy(sources, to: destination, control: CopyControl(), resolve: { target, _ in
+            switch target.lastPathComponent {
+            case "first.txt": return .keepBoth
+            case "second.txt":
+                secondPrompt.fulfill()
+                return .keepBothAll
+            default:
+                XCTFail("Unexpected prompt for \(target.lastPathComponent)")
+                return .skip
+            }
+        }, progress: { _ in })
+        await fulfillment(of: [secondPrompt], timeout: 1)
+
+        for name in conflicts {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("\(name).txt")), Data([2]))
+        }
+        for name in ["first 2.txt", "second 2.txt", "third 3.txt", "unique.txt"] {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(name)), Data([1]))
+        }
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("third 2.txt")), Data([3]))
+    }
+
+    func testUndoReplacementRestoresOldFileAndPreservesSource() async throws {
+        let destination = root.appendingPathComponent("copies")
+        let file = root.appendingPathComponent(UUID().uuidString)
+        let target = destination.appendingPathComponent(file.lastPathComponent)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        try Data([1]).write(to: file)
+        try Data([2]).write(to: target)
+        let log = FileUndoLog()
+
+        try await CopyConflict.copy([file], to: destination, control: CopyControl(), resolve: { _, _ in .replace },
+                                    undo: log, progress: { _ in })
+        XCTAssertEqual(try Data(contentsOf: target), Data([1]))
+        try XCTUnwrap(log.steps.last).undo()
+        XCTAssertEqual(try Data(contentsOf: target), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        try removeTrashedTestCopy(named: target.lastPathComponent)
+    }
+
+    func testUndoCopyUsesKeepBothNameAndRejectsModifiedNestedFile() async throws {
+        let folder = root.appendingPathComponent(UUID().uuidString)
+        let child = folder.appendingPathComponent("nested")
+        let copy = root.appendingPathComponent("\(folder.lastPathComponent) 2")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data([1]).write(to: child)
+        let log = FileUndoLog()
+        func copyFolder() async throws -> FileUndoStep {
+            try await CopyConflict.copy([folder], to: root, control: CopyControl(), resolve: { _, _ in .keepBoth },
+                                        undo: log, progress: { _ in })
+            return try XCTUnwrap(log.steps.last)
+        }
+        let firstCopy = try await copyFolder()
+        try firstCopy.undo()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
+        try removeTrashedTestCopy(named: copy.lastPathComponent)
+
+        let step = try await copyFolder()
+        let copiedChild = copy.appendingPathComponent(child.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: copiedChild), Data([1]))
+        try Data([2, 3]).write(to: copiedChild)
+        XCTAssertThrowsError(try step.undo())
+        XCTAssertEqual(try Data(contentsOf: copiedChild), Data([2, 3]))
+        XCTAssertEqual(try Data(contentsOf: child), Data([1]))
+    }
+
+    func testUndoPartialMoveDoesNotOverwriteOccupiedOriginal() throws {
+        let destination = root.appendingPathComponent("moved")
+        let file = root.appendingPathComponent("first")
+        let existing = root.appendingPathComponent("second")
+        let moved = destination.appendingPathComponent(file.lastPathComponent)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        try Data([1]).write(to: file)
+        try Data([2]).write(to: existing)
+        try Data([3]).write(to: destination.appendingPathComponent(existing.lastPathComponent))
+        let log = FileUndoLog()
+
+        XCTAssertThrowsError(try FileAction.move(destination).run([file, existing], undo: log))
+        XCTAssertEqual(log.steps.count, 1)
+        let step = try XCTUnwrap(log.steps.first)
+        try Data([4]).write(to: file)
+        XCTAssertThrowsError(try step.undo())
+        XCTAssertEqual(try Data(contentsOf: moved), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: file), Data([4]))
+        try FileManager.default.removeItem(at: file)
+        try step.undo()
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: moved.path))
+    }
+
+    func testUndoTrashRestoresOriginal() throws {
+        let file = root.appendingPathComponent(UUID().uuidString)
+        let log = FileUndoLog()
+        try Data([1]).write(to: file)
+        try FileAction.trash.run([file], undo: log)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        try XCTUnwrap(log.steps.last).undo()
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+    }
+
+    private func removeTrashedTestCopy(named name: String) throws {
+        let manager = FileManager.default
+        let trash = try manager.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: root, create: false)
+        let item = trash.appendingPathComponent(name)
+        if manager.fileExists(atPath: item.path) { try manager.removeItem(at: item) }
+    }
+
+    func testSkipAsksAgainAndSkipAllOnlyAffectsConflictingFiles() async throws {
+        let destination = root.appendingPathComponent("copies")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let conflicts = ["skip", "skip-all", "no-prompt"]
+        let sources = try (["first"] + conflicts + ["last"]).map { name in
+            let url = root.appendingPathComponent(name)
+            try Data([1]).write(to: url)
+            return url
+        }
+        for name in conflicts { try Data([2]).write(to: destination.appendingPathComponent(name)) }
+        let secondPrompt = expectation(description: "The next conflict still prompts after a single skip")
+        try await CopyConflict.copy(sources, to: destination, control: CopyControl(), resolve: { target, _ in
+            switch target.lastPathComponent {
+            case "skip": return .skip
+            case "skip-all":
+                secondPrompt.fulfill()
+                return .skipAll
+            default:
+                XCTFail("Unexpected prompt for \(target.lastPathComponent)")
+                return .skip
+            }
+        }, progress: { _ in })
+        await fulfillment(of: [secondPrompt], timeout: 1)
+        for name in conflicts {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(name)), Data([2]))
+        }
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("last")), Data([1]))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: destination.path)),
+                       Set(["first", "last"] + conflicts))
+    }
+
     func testCopyProgressTracksFilesAndDoesNotOverwrite() throws {
         let fm = FileManager.default
         let file = root.appendingPathComponent("file")
