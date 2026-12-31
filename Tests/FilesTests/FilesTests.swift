@@ -121,7 +121,11 @@ final class FilesTests: XCTestCase {
         try await CopyConflict.copy([file], to: destination, control: CopyControl(), resolve: { _, _ in .replace },
                                     undo: log, progress: { _ in })
         XCTAssertEqual(try Data(contentsOf: target), Data([1]))
-        try XCTUnwrap(log.steps.last).undo()
+        let redo = try XCTUnwrap(log.steps.last).reverse()
+        XCTAssertEqual(try Data(contentsOf: target), Data([2]))
+        let undoAgain = try redo.reverse()
+        XCTAssertEqual(try Data(contentsOf: target), Data([1]))
+        try undoAgain.undo()
         XCTAssertEqual(try Data(contentsOf: target), Data([2]))
         XCTAssertEqual(try Data(contentsOf: file), Data([1]))
         try removeTrashedTestCopy(named: target.lastPathComponent)
@@ -140,9 +144,11 @@ final class FilesTests: XCTestCase {
             return try XCTUnwrap(log.steps.last)
         }
         let firstCopy = try await copyFolder()
-        try firstCopy.undo()
+        let redo = try firstCopy.reverse()
         XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
-        try removeTrashedTestCopy(named: copy.lastPathComponent)
+        _ = try redo.reverse()
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("nested")), Data([1]))
+        try FileManager.default.removeItem(at: copy)
 
         let step = try await copyFolder()
         let copiedChild = copy.appendingPathComponent(child.lastPathComponent)
@@ -172,9 +178,16 @@ final class FilesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: moved), Data([1]))
         XCTAssertEqual(try Data(contentsOf: file), Data([4]))
         try FileManager.default.removeItem(at: file)
-        try step.undo()
+        let redo = try step.reverse()
         XCTAssertEqual(try Data(contentsOf: file), Data([1]))
         XCTAssertFalse(FileManager.default.fileExists(atPath: moved.path))
+        try Data([5]).write(to: moved)
+        XCTAssertThrowsError(try redo.reverse())
+        XCTAssertEqual(try Data(contentsOf: moved), Data([5]))
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        try FileManager.default.removeItem(at: moved)
+        _ = try redo.reverse()
+        XCTAssertEqual(try Data(contentsOf: moved), Data([1]))
     }
 
     func testUndoTrashRestoresOriginal() throws {
@@ -183,7 +196,11 @@ final class FilesTests: XCTestCase {
         try Data([1]).write(to: file)
         try FileAction.trash.run([file], undo: log)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
-        try XCTUnwrap(log.steps.last).undo()
+        let redo = try XCTUnwrap(log.steps.last).reverse()
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        let undoAgain = try redo.reverse()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        try undoAgain.undo()
         XCTAssertEqual(try Data(contentsOf: file), Data([1]))
     }
 

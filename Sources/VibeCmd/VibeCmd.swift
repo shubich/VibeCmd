@@ -13,27 +13,29 @@ private struct FileUndoCommand {
 
 private extension FocusedValues {
     @Entry var fileUndo: FileUndoCommand?
+    @Entry var fileRedo: FileUndoCommand?
 }
 
 private struct FileUndoCommands: Commands {
-    @FocusedValue(\.fileUndo) private var command
+    @FocusedValue(\.fileUndo) private var undo
+    @FocusedValue(\.fileRedo) private var redo
 
     var body: some Commands {
         CommandGroup(after: .undoRedo) {
-            Button(command?.title ?? "Отменить файловую операцию") { command?.perform() }
-                .disabled(command == nil)
+            Button(undo?.title ?? "Отменить файловую операцию") { undo?.perform() }.disabled(undo == nil)
+            Button(redo?.title ?? "Повторить файловую операцию") { redo?.perform() }.disabled(redo == nil)
         }
     }
 }
 
 private struct FileUndoShortcut: NSViewRepresentable {
-    let perform: () -> Bool
+    let perform: (_ redo: Bool) -> Bool
 
     func makeNSView(context: Context) -> Monitor { Monitor() }
     func updateNSView(_ view: Monitor, context: Context) { view.perform = perform }
 
     final class Monitor: NSView {
-        var perform: (() -> Bool)?
+        var perform: ((Bool) -> Bool)?
         private var token: Any?
 
         override func viewDidMoveToWindow() {
@@ -42,13 +44,14 @@ private struct FileUndoShortcut: NSViewRepresentable {
             token = nil
             guard window != nil else { return }
             token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
                 guard let self, let window = self.window, event.window === window, window.attachedSheet == nil,
                       !(window.firstResponder is NSTextView),
-                      event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                      modifiers == .command || modifiers == [.command, .shift],
                       event.characters?.lowercased() == "z" || event.charactersIgnoringModifiers?.lowercased() == "z"
                 else { return event }
                 if event.isARepeat { return nil }
-                return self.perform?() == true ? nil : event
+                return self.perform?(modifiers.contains(.shift)) == true ? nil : event
             }
         }
     }
@@ -136,7 +139,7 @@ struct Commander: View {
     @State private var previewKeyMonitor: Any?
     @Environment(\.openWindow) private var openWindow
     @State private var failure: String?
-    @State private var canForgetUndo = false
+    @State private var failedRedo: Bool?
     @State private var busy = false
     @State private var copyStatus: (names: [String], destination: URL, progress: FileCopyProgress, fromDevice: Bool)?
     @State private var copyControl: CopyControl?
@@ -144,7 +147,9 @@ struct Commander: View {
     @State private var copyPaused = false
     @State private var copyCancelling = false
     @State private var fileClipboard = FileClipboard()
-    @State private var undoHistory: [(title: String, steps: [FileUndoStep])] = []
+    private typealias HistoryBatch = (operation: String, steps: [FileUndoStep])
+    @State private var undoHistory: [HistoryBatch] = []
+    @State private var redoHistory: [HistoryBatch] = []
     @FocusState private var focus: Bool?
 
     private var active: Pane { rightActive ? right : left }
@@ -175,12 +180,13 @@ struct Commander: View {
                 }
             }
         }
-        .background(FileUndoShortcut {
-            guard let command = fileUndoCommand else { return false }
+        .background(FileUndoShortcut { redo in
+            guard let command = historyCommand(redo: redo) else { return false }
             command.perform()
             return true
         })
-        .focusedSceneValue(\.fileUndo, fileUndoCommand)
+        .focusedSceneValue(\.fileUndo, historyCommand(redo: false))
+        .focusedSceneValue(\.fileRedo, historyCommand(redo: true))
         .toolbar {
             ToolbarItemGroup {
                 Button("Обновить", systemImage: "arrow.clockwise") { refresh() }.keyboardShortcut("r")
@@ -274,13 +280,8 @@ struct Commander: View {
                 dialog(action)
             }
         }
-        .alert("Не удалось выполнить операцию", isPresented: Binding(
-            get: { failure != nil }, set: { if !$0 { failure = nil; canForgetUndo = false } }
-        )) {
-            Button("Закрыть", role: .cancel) {}
-            if canForgetUndo {
-                Button("Забыть эту операцию", role: .destructive) { _ = undoHistory.popLast() }
-            }
+        .alert("Не удалось выполнить операцию", isPresented: failurePresented) {
+            failureButtons
         } message: { Text(failure ?? "") }
         .onAppear {
             refresh()
@@ -304,6 +305,20 @@ struct Commander: View {
             guard let volume = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
             left.volumeDidUnmount(volume)
             right.volumeDidUnmount(volume)
+        }
+    }
+
+    private var failurePresented: Binding<Bool> {
+        Binding(get: { failure != nil }, set: { if !$0 { failure = nil; failedRedo = nil } })
+    }
+
+    @ViewBuilder private var failureButtons: some View {
+        Button("Закрыть", role: .cancel) {}
+        if let redo = failedRedo {
+            Button("Забыть эту операцию", role: .destructive) {
+                if redo { _ = redoHistory.popLast() }
+                else { _ = undoHistory.popLast() }
+            }
         }
     }
 
@@ -521,7 +536,7 @@ struct Commander: View {
                 }
                 return ([], nil)
             }.value
-            recordUndo("Отменить перемещение", undo)
+            recordUndo("перемещение", undo)
             failure = moveError
             do { try fileClipboard.finishMove(contents, remaining: remaining) }
             catch { failure = [moveError, error.localizedDescription].compactMap { $0 }.joined(separator: "\n") }
@@ -545,7 +560,7 @@ struct Commander: View {
         report(FileCopyProgress(index: 0, fraction: nil))
         copyTask = Task {
             defer {
-                recordUndo("Отменить копирование", undo)
+                recordUndo("копирование", undo)
                 copyStatus = nil
                 copyControl = nil
                 copyTask = nil
@@ -655,9 +670,9 @@ struct Commander: View {
         let undo = FileUndoLog()
         execute(onCompletion: {
             switch command {
-            case .move: recordUndo("Отменить перемещение", undo)
+            case .move: recordUndo("перемещение", undo)
             case .trash:
-                recordUndo("Отменить удаление", undo)
+                recordUndo("удаление", undo)
                 if !undo.steps.isEmpty { Self.playTrashSound() }
             default: break
             }
@@ -666,33 +681,47 @@ struct Commander: View {
         }
     }
 
-    private var fileUndoCommand: FileUndoCommand? {
-        guard !busy, prompt == nil, failure == nil, preview == nil, let batch = undoHistory.last else { return nil }
-        return FileUndoCommand(title: batch.title, perform: undoFiles)
+    private func historyCommand(redo: Bool) -> FileUndoCommand? {
+        guard !busy, prompt == nil, failure == nil, preview == nil,
+              let batch = (redo ? redoHistory : undoHistory).last else { return nil }
+        return FileUndoCommand(title: "\(redo ? "Повторить" : "Отменить") \(batch.operation)") {
+            reverseFiles(redo: redo)
+        }
     }
 
-    private func recordUndo(_ title: String, _ log: FileUndoLog) {
+    private func recordUndo(_ operation: String, _ log: FileUndoLog) {
         let steps = log.steps
         guard !steps.isEmpty else { return }
-        undoHistory.append((title, steps))
+        undoHistory.append((operation, steps))
+        redoHistory.removeAll()
     }
 
-    private func undoFiles() {
-        guard fileUndoCommand != nil, let batch = undoHistory.last else { return }
+    private func reverseFiles(redo: Bool) {
+        guard !busy, let batch = (redo ? redoHistory : undoHistory).last else { return }
         busy = true
         Task {
-            let (remaining, error) = await Task.detached(priority: .userInitiated) { () -> (Int, String?) in
+            let (remaining, inverse, error) = await Task.detached(priority: .userInitiated) { () -> (Int, [FileUndoStep], String?) in
+                var inverse: [FileUndoStep] = []
                 for index in batch.steps.indices.reversed() {
-                    do { try batch.steps[index].undo() }
-                    catch { return (index + 1, error.localizedDescription) }
+                    do { inverse.append(try batch.steps[index].reverse()) }
+                    catch { return (index + 1, inverse, error.localizedDescription) }
                 }
-                return (0, nil)
+                return (0, inverse, nil)
             }.value
-            undoHistory.removeLast()
-            if remaining > 0 { undoHistory.append((batch.title, Array(batch.steps.prefix(remaining)))) }
+            let pending = (batch.operation, Array(batch.steps.prefix(remaining)))
+            let reversed = (batch.operation, inverse)
+            if redo {
+                redoHistory.removeLast()
+                if remaining > 0 { redoHistory.append(pending) }
+                if !inverse.isEmpty { undoHistory.append(reversed) }
+            } else {
+                undoHistory.removeLast()
+                if remaining > 0 { undoHistory.append(pending) }
+                if !inverse.isEmpty { redoHistory.append(reversed) }
+            }
             if let error {
-                canForgetUndo = true
-                failure = "Не отменено объектов: \(remaining).\n\n\(error)"
+                failedRedo = redo
+                failure = "\(redo ? "Не повторено" : "Не отменено") объектов: \(remaining).\n\n\(error)"
             }
             busy = false
             refresh()

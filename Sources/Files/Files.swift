@@ -187,7 +187,7 @@ public enum FileAction: Sendable {
                 try fm.moveItem(at: source, to: child(name, in: source.deletingLastPathComponent()))
             case .trash:
                 if let undo {
-                    undo.append(try .move(source) { try FileUndoStep.trash(source) })
+                    undo.append(try .trashed(source))
                 } else {
                     try fm.trashItem(at: source, resultingItemURL: nil)
                 }

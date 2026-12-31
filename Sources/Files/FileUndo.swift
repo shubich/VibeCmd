@@ -49,13 +49,20 @@ public struct FileUndoStep: Sendable {
 
     private enum Change: Sendable {
         case move(Relocation)
+        case restoreTrash(Relocation)
+        case trashAgain(Relocation)
         case copy(item: URL, snapshot: [String: Stamp], replaced: Relocation?)
+        case restoreCopy(Relocation)
     }
 
     private let change: Change
 
     static func move(_ original: URL, using operation: () throws -> URL) throws -> Self {
         Self(change: .move(try relocate(original, using: operation)))
+    }
+
+    static func trashed(_ original: URL) throws -> Self {
+        Self(change: .restoreTrash(try relocate(original) { try trash(original) }))
     }
 
     private static func relocate(_ original: URL, using operation: () throws -> URL) throws -> Relocation {
@@ -85,21 +92,45 @@ public struct FileUndoStep: Sendable {
     }
 
     public func undo() throws {
+        _ = try reverse()
+    }
+
+    public func reverse() throws -> Self {
         let manager = FileManager.default
         switch change {
         case let .move(relocation):
+            return try Self.move(relocation.item) {
+                try relocation.restore()
+                return relocation.original
+            }
+        case let .restoreTrash(relocation):
             try relocation.restore()
+            return Self(change: .trashAgain(relocation))
+        case let .trashAgain(relocation):
+            guard try Stamp(relocation.original).identity == relocation.identity,
+                  try Self.parentIdentity(of: relocation.original) == relocation.parent else {
+                throw Self.changed(relocation.original)
+            }
+            return try Self.trashed(relocation.original)
+        case let .restoreCopy(relocation):
+            try relocation.validate()
+            let snapshot = try Self.snapshot(relocation.item)
+            try relocation.restore()
+            return Self(change: .copy(item: relocation.original, snapshot: snapshot, replaced: nil))
         case let .copy(item, originalSnapshot, replaced):
             guard try Self.snapshot(item) == originalSnapshot else { throw Self.changed(item) }
             try replaced?.validate()
-            let removed = try Self.trash(item)
-            if let replaced {
+            let restoredSnapshot = try replaced.map { try Self.snapshot($0.item) }
+            let removed = try Self.relocate(item) { try Self.trash(item) }
+            if let replaced, let restoredSnapshot {
                 do { try replaced.restore() }
                 catch {
-                    try Self.rollback(after: error) { try manager.moveItem(at: removed, to: item) }
+                    try Self.rollback(after: error) { try manager.moveItem(at: removed.item, to: item) }
                     throw error
                 }
+                return Self(change: .copy(item: item, snapshot: restoredSnapshot, replaced: removed))
             }
+            return Self(change: .restoreCopy(removed))
         }
     }
 
