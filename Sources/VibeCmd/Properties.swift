@@ -5,6 +5,7 @@ struct Properties: View {
     let entry: Entry
     @Environment(\.dismiss) private var dismiss
     @State private var details: Details?
+    @State private var childCount: Result<Int, Error>?
     @State private var folderSize: FolderSize?
     @State private var media: MediaInfo?
     @State private var readingMedia = false
@@ -65,6 +66,9 @@ struct Properties: View {
             }
             guard !Task.isCancelled else { return }
             if entry.folder {
+                do { childCount = .success(try await Entry.childCount(in: url)) }
+                catch is CancellationError { return }
+                catch { childCount = .failure(error) }
                 do { folderSize = try await FolderSize.calculate(at: url) }
                 catch is CancellationError { return }
                 catch { failure = "Не удалось подсчитать размер: \(error.localizedDescription)" }
@@ -82,6 +86,13 @@ struct Properties: View {
             row("Путь", entry.id.path)
             if let details {
                 row("Тип", details.localizedTypeDescription)
+                if entry.folder {
+                    switch childCount {
+                    case .success(let count): row("Элементов", count.formatted())
+                    case .failure(let error): row("Элементов", "Недоступно: \(error.localizedDescription)")
+                    case nil: row("Элементов", "Подсчёт…")
+                    }
+                }
                 if let bytes = entry.folder ? folderSize?.bytes : details.fileSize {
                     let partial = folderSize?.incomplete == true
                     row(partial ? "Не менее" : "Размер", "\(bytes.formatted()) байт (\(readableSize(bytes)))")

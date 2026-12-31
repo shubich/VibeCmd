@@ -1,8 +1,30 @@
 import XCTest
+import AppKit
+import Carbon.HIToolbox
 import Files
 @testable import VibeCmd
 
 final class PaneTests: XCTestCase {
+    @MainActor
+    func testQuickLookMapsVerticalArrowsToHorizontalNavigation() throws {
+        func key(_ code: Int, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                          timestamp: 0, windowNumber: 0, context: nil, characters: "",
+                                          charactersIgnoringModifiers: "", isARepeat: true, keyCode: UInt16(code)))
+        }
+
+        let previous = Commander.quickLookNavigationEvent(try key(kVK_UpArrow))
+        XCTAssertEqual(Int(previous.keyCode), kVK_LeftArrow)
+        XCTAssertEqual(previous.characters?.unicodeScalars.first?.value, UInt32(NSLeftArrowFunctionKey))
+        let next = Commander.quickLookNavigationEvent(try key(kVK_DownArrow))
+        XCTAssertEqual(Int(next.keyCode), kVK_RightArrow)
+        XCTAssertEqual(next.characters?.unicodeScalars.first?.value, UInt32(NSRightArrowFunctionKey))
+        XCTAssertTrue(next.isARepeat)
+
+        let modified = try key(kVK_DownArrow, modifiers: .command)
+        XCTAssertTrue(Commander.quickLookNavigationEvent(modified) === modified)
+    }
+
     func testMarqueeSelectsIntersectingTilesNotAnIndexRange() {
         let ids = (0..<6).map { URL(fileURLWithPath: "/tile\($0)") }
         let layout = FileFrames(frames: Dictionary(uniqueKeysWithValues: ids.enumerated().map { index, id in

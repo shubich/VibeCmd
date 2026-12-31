@@ -85,6 +85,20 @@ final class FilesTests: XCTestCase {
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: destination.path)), ["first", "second"])
     }
 
+    func testFolderChildCountIncludesHiddenEntriesWithoutTraversingSubfolders() async throws {
+        let emptyCount = try await Entry.childCount(in: root)
+        XCTAssertEqual(emptyCount, 0)
+
+        let nested = root.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        try Data().write(to: nested.appendingPathComponent("nested-file"))
+        try Data().write(to: root.appendingPathComponent(".hidden"))
+        try Data().write(to: root.appendingPathComponent("file"))
+
+        let count = try await Entry.childCount(in: root)
+        XCTAssertEqual(count, 3)
+    }
+
     func testFolderSizeIncludesHiddenAndNestedFilesButDoesNotFollowLinks() async throws {
         let nested = root.appendingPathComponent(".nested")
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)

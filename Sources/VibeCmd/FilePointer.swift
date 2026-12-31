@@ -1,4 +1,5 @@
 import SwiftUI
+import Carbon.HIToolbox
 import Files
 
 struct FileBounds: PreferenceKey {
@@ -26,6 +27,7 @@ struct FilePointer: NSViewRepresentable {
     let model: Pane
     let activate: () -> Void
     let isListFocused: () -> Bool
+    let trashSelection: () -> Void
     let open: (Entry) -> Void
     let menu: (Entry?) -> NSMenu?
 
@@ -68,12 +70,21 @@ struct FilePointer: NSViewRepresentable {
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, let window = self.window, event.window === window,
                       self.enabled, let pointer = self.pointer, pointer.isListFocused(),
-                      !(window.firstResponder is NSTextView),
-                      event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
-                      event.characters?.lowercased() == "a" || event.charactersIgnoringModifiers?.lowercased() == "a"
+                      !(window.firstResponder is NSTextView)
                 else { return event }
-                pointer.model.selectAllVisible()
-                return nil
+
+                let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                if modifiers == .command,
+                   event.characters?.lowercased() == "a" || event.charactersIgnoringModifiers?.lowercased() == "a" {
+                    pointer.model.selectAllVisible()
+                    return nil
+                }
+                if modifiers.isEmpty, event.keyCode == kVK_Delete, window.attachedSheet == nil,
+                   !pointer.model.readOnly, !pointer.model.selection.isEmpty {
+                    if !event.isARepeat { pointer.trashSelection() }
+                    return nil
+                }
+                return event
             }
         }
 

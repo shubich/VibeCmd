@@ -192,6 +192,14 @@ struct Browser: View {
             let item = FileMenuItem(action.rawValue) { perform(action) }
             item.image = NSImage(systemSymbolName: action.icon, accessibilityDescription: nil)
             menu.addItem(item)
+            menu.addItem(.separator())
+            let directory = model.location
+            menu.addItem(FileMenuItem("Свойства") { properties(Entry(directory: directory)) })
+            menu.addItem(FileMenuItem("Показать в Finder") {
+                if !NSWorkspace.shared.open(directory) {
+                    model.error = "Не удалось открыть папку в Finder: \(directory.path)"
+                }
+            })
             return menu
         }
         model.selectContext(entry.id)
@@ -242,7 +250,8 @@ struct Browser: View {
                 .overlayPreferenceValue(FileBounds.self) { anchors in
                     GeometryReader { geometry in
                         FilePointer(layout: FileFrames(frames: anchors.mapValues { geometry[$0] }),
-                                    model: model, activate: activate, isListFocused: { focus.wrappedValue == side },
+                                    model: model, activate: activate, isListFocused: { active && focus.wrappedValue == side },
+                                    trashSelection: { perform(.trash) },
                                     open: open, menu: menu)
                     }
                 }
@@ -262,7 +271,7 @@ struct Browser: View {
                 case .tab: swap()
                 case .return: if let item = model.selected.first { open(item) }
                 case .space: perform(.preview)
-                case .delete, .deleteForward, "\u{8}":
+                case .deleteForward:
                     if !model.readOnly && !model.selection.isEmpty && key.phase == .down { perform(.trash) }
                 case .upArrow where key.modifiers.contains(.command): up()
                 case .upArrow, .downArrow, .leftArrow, .rightArrow:

@@ -20,6 +20,18 @@ public struct Entry: Identifiable, Hashable, Sendable, Codable {
                          modified: values.contentModificationDate)
         }
     }
+
+    public static func childCount(in directory: URL) async throws -> Int {
+        try Task.checkCancellation()
+        return try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [], options: []).count
+    }
+}
+
+extension Entry {
+    public init(directory: URL) {
+        self.init(id: directory, folder: true, size: nil, modified: nil)
+    }
 }
 
 public struct FolderSize: Sendable {

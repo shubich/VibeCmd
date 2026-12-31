@@ -1,5 +1,7 @@
 import SwiftUI
+import Carbon.HIToolbox
 import QuickLook
+import Quartz
 import Files
 
 @main
@@ -75,6 +77,7 @@ struct Commander: View {
     @State private var input = ""
     @State private var preview: URL?
     @State private var previewSource: (pane: Pane, items: [URL])?
+    @State private var previewKeyMonitor: Any?
     @Environment(\.openWindow) private var openWindow
     @State private var failure: String?
     @State private var busy = false
@@ -154,8 +157,18 @@ struct Commander: View {
         .onExitCommand { if deviceActive { deviceSelection.removeAll() } }
         .quickLookPreview($preview, in: previewSource?.items ?? [])
         .onChange(of: preview) { _, id in
-            if let id { previewSource?.pane.select(id) }
-            else { previewSource = nil }
+            if let id {
+                previewSource?.pane.select(id)
+                if previewKeyMonitor == nil {
+                    previewKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                        guard event.window is QLPreviewPanel else { return event }
+                        return Self.quickLookNavigationEvent(event)
+                    }
+                }
+            } else {
+                previewSource = nil
+                stopMonitoringPreviewKeys()
+            }
         }
         .sheet(item: $prompt, onDismiss: { activate(rightActive) }) { action in
             if action == .extract, let source = active.selectedArchive {
@@ -180,7 +193,10 @@ struct Commander: View {
             focus = deviceSide == rightActive ? nil : rightActive
             if deviceSide != nil { deviceCatalog.show() }
         }
-        .onDisappear { if deviceSide != nil { deviceCatalog.hide() } }
+        .onDisappear {
+            if deviceSide != nil { deviceCatalog.hide() }
+            stopMonitoringPreviewKeys()
+        }
         .onChange(of: deviceCatalog.copyDestination) { previous, current in
             guard let previous, current == nil else { return }
             for pane in [left, right] where !pane.readOnly && pane.location.standardizedFileURL.path == previous.standardizedFileURL.path {
@@ -190,6 +206,31 @@ struct Commander: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !busy && prompt == nil { refresh() }
         }
+    }
+
+    private func stopMonitoringPreviewKeys() {
+        if let previewKeyMonitor {
+            NSEvent.removeMonitor(previewKeyMonitor)
+            self.previewKeyMonitor = nil
+        }
+    }
+
+    static func quickLookNavigationEvent(_ event: NSEvent) -> NSEvent {
+        guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
+        let keyCode: Int
+        let character: Int
+        switch Int(event.keyCode) {
+        case kVK_UpArrow: (keyCode, character) = (kVK_LeftArrow, NSLeftArrowFunctionKey)
+        case kVK_DownArrow: (keyCode, character) = (kVK_RightArrow, NSRightArrowFunctionKey)
+        default: return event
+        }
+        guard let scalar = UnicodeScalar(character) else { return event }
+        let characters = String(scalar)
+        return NSEvent.keyEvent(with: .keyDown, location: event.locationInWindow,
+                               modifierFlags: event.modifierFlags, timestamp: event.timestamp,
+                               windowNumber: event.windowNumber, context: nil, characters: characters,
+                               charactersIgnoringModifiers: characters, isARepeat: event.isARepeat,
+                               keyCode: UInt16(keyCode)) ?? event
     }
 
     private func pane(_ model: Pane, rightSide: Bool) -> some View {
