@@ -147,6 +147,7 @@ struct Commander: View {
     @State private var pendingPreview: ArchiveSelection?
     @State private var previewKeyMonitor: Any?
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var failure: String?
     @State private var failedRedo: Bool?
     @State private var busy = false
@@ -215,11 +216,7 @@ struct Commander: View {
                     .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(!available(.batchRename))
                 Button(Command.folderSearch.rawValue, systemImage: Command.folderSearch.icon) { perform(.folderSearch) }
                     .keyboardShortcut("f").disabled(!available(.folderSearch))
-                Button("Очередь операций", systemImage: transferring ? "tray.full.fill" : "tray.full") {
-                    showTransfers.toggle()
-                }
-                .help("Очередь операций: \(transfers.waiting.count) ожидают")
-                .popover(isPresented: $showTransfers) { transferPanel }
+                transferQueueButton
                 Button("Перейти к папке", systemImage: "folder") { perform(.path) }
                     .keyboardShortcut("g", modifiers: [.command, .shift]).disabled(!available(.path))
                 Button("Подключиться к SMB", systemImage: "network") { perform(.server) }.keyboardShortcut("k")
@@ -475,12 +472,20 @@ struct Commander: View {
                 activate: { activate(rightSide) },
                 swap: singlePane ? nil : { activate(!rightSide) },
                 open: { entry in
-                    if entry.folder { model.load(entry.id) }
-                    else if model.readOnly { previewArchiveEntry(entry, in: model) }
-                    else if ArchiveFormat(rawValue: entry.id.pathExtension.lowercased()) != nil {
-                        model.load(entry.id, archive: entry.id)
+                    if model.readOnly && !entry.folder {
+                        previewArchiveEntry(entry, in: model)
+                        return
                     }
-                    else if !NSWorkspace.shared.open(entry.id) { failure = "Не удалось открыть \(entry.name)" }
+                    do {
+                        if let directory = try entry.directoryForNavigation() { model.load(directory) }
+                        else if ArchiveFormat(rawValue: entry.id.pathExtension.lowercased()) != nil {
+                            model.load(entry.id, archive: entry.id)
+                        } else if !NSWorkspace.shared.open(entry.id) {
+                            failure = "Не удалось открыть \(entry.name)"
+                        }
+                    } catch {
+                        failure = "Не удалось открыть \(entry.name): \(error.localizedDescription)"
+                    }
                 }, properties: { openWindow(id: "properties", value: $0) }, perform: perform,
                 trashImmediately: {
                     guard prompt == nil, !busy, available(.trash) else { return }
@@ -792,11 +797,36 @@ struct Commander: View {
         }, background: background)
     }
 
+    private var transferQueueButton: some View {
+        let inBackground = transferring && transferBackground
+        return Button {
+            showTransfers.toggle()
+        } label: {
+            Label {
+                Text("Очередь операций")
+            } icon: {
+                Image(systemName: transferring ? "tray.full.fill" : "tray.full")
+                    .foregroundStyle(inBackground ? Color.blue : Color.primary)
+                    .symbolEffect(.pulse, options: .repeating,
+                                  isActive: inBackground && !copyPaused && !copyCancelling && !reduceMotion)
+            }
+        }
+        .help("Очередь операций: \(transfers.waiting.count) ожидают")
+        .popover(isPresented: $showTransfers) { transferPanel }
+    }
+
     private var transferPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Очередь операций").font(.headline)
                 Spacer()
+                if let current = transfers.active, transferBackground {
+                    Button("Вернуть в центр") {
+                        guard transfers.active?.id == current.id else { return }
+                        showTransfers = false
+                        transferBackground = false
+                    }
+                }
                 Button("Очистить историю") { transfers.clearResults() }.disabled(transfers.results.isEmpty)
             }
             if let current = transfers.active { transferView(current.request) }
@@ -860,11 +890,21 @@ struct Commander: View {
             decisions.append(decision)
             return alert.addButton(withTitle: title)
         }
+        let skip = add("Пропустить", .skip)
+        skip.keyEquivalent = "\r"
+        _ = add("Пропустить все", .skipAll)
         _ = add("Оставить оба", .keepBoth)
         _ = add("Оставить оба для всех", .keepBothAll)
-        if canReplace { _ = add("Заменить", .replace) }
-        add("Пропустить", .skip).keyEquivalent = "\u{1b}"
-        _ = add("Пропустить все", .skipAll)
+        if canReplace {
+            _ = add("Заменить", .replace)
+            _ = add("Заменить все", .replaceAll)
+        }
+        let escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === alert.window, event.charactersIgnoringModifiers == "\u{1b}" else { return event }
+            skip.performClick(nil)
+            return nil
+        }
+        defer { if let escape { NSEvent.removeMonitor(escape) } }
         let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         return decisions.indices.contains(index) ? decisions[index] : .skip
     }

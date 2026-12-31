@@ -14,6 +14,31 @@ final class FilesTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
     }
 
+    func testDirectoryLinkNavigatesToItsTargetWithoutReclassifyingTheEntry() throws {
+        let fm = FileManager.default
+        let volumeLink = root.appendingPathComponent("Macintosh HD")
+        let volume = URL(fileURLWithPath: "/", isDirectory: true)
+        let file = root.appendingPathComponent("file.txt")
+        let fileLink = root.appendingPathComponent("file-link")
+        let app = root.appendingPathComponent("Test.app", isDirectory: true)
+        let appLink = root.appendingPathComponent("app-link")
+        try Data().write(to: file)
+        try fm.createDirectory(at: app, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: volumeLink, withDestinationURL: volume)
+        try fm.createSymbolicLink(at: fileLink, withDestinationURL: file)
+        try fm.createSymbolicLink(at: appLink, withDestinationURL: app)
+
+        let entries = try Entry.read(root, hidden: false)
+        let link = try XCTUnwrap(entries.first { $0.name == volumeLink.lastPathComponent })
+        XCTAssertFalse(link.folder)
+        XCTAssertEqual(link.id.lastPathComponent, volumeLink.lastPathComponent)
+        XCTAssertEqual(try link.directoryForNavigation(), volume)
+        for url in [fileLink, appLink] {
+            let entry = try XCTUnwrap(entries.first { $0.name == url.lastPathComponent })
+            XCTAssertNil(try entry.directoryForNavigation())
+        }
+    }
+
     func testCopyConflictReplacesOnlyAfterConfirmation() async throws {
         let destination = root.appendingPathComponent("copies")
         let file = root.appendingPathComponent("photo.jpg")
@@ -107,6 +132,47 @@ final class FilesTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(name)), Data([1]))
         }
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("third 2.txt")), Data([3]))
+    }
+
+    func testReplaceAllStillPromptsForAnObjectThatCannotBeReplaced() async throws {
+        let fm = FileManager.default
+        let destination = root.appendingPathComponent("copies")
+        try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+        let sources = try ["first", "all", "same-file", "next", "unique"].map { name in
+            let source = root.appendingPathComponent(name)
+            try Data([1]).write(to: source)
+            let target = destination.appendingPathComponent(name)
+            if name == "same-file" { try fm.linkItem(at: source, to: target) }
+            else if name != "unique" { try Data([2]).write(to: target) }
+            return source
+        }
+
+        let allPrompt = expectation(description: "Single replacement does not apply to the next conflict")
+        let protectedPrompt = expectation(description: "Replacement policy does not bypass the source check")
+        try await CopyConflict.copy(sources, to: destination, control: CopyControl(), resolve: { target, canReplace in
+            switch target.lastPathComponent {
+            case "first":
+                XCTAssertTrue(canReplace)
+                return .replace
+            case "all":
+                XCTAssertTrue(canReplace)
+                allPrompt.fulfill()
+                return .replaceAll
+            case "same-file":
+                XCTAssertFalse(canReplace)
+                protectedPrompt.fulfill()
+                return .keepBoth
+            default:
+                XCTFail("Unexpected prompt for \(target.lastPathComponent)")
+                return .skip
+            }
+        }, progress: { _ in })
+        await fulfillment(of: [allPrompt, protectedPrompt], timeout: 1, enforceOrder: true)
+
+        for name in ["first", "all", "same-file", "same-file 2", "next", "unique"] {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(name)), Data([1]))
+        }
+        XCTAssertEqual(try Data(contentsOf: sources[2]), Data([1]))
     }
 
     func testUndoReplacementRestoresOldFileAndPreservesSource() async throws {

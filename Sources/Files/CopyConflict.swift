@@ -3,7 +3,7 @@ import OSLog
 
 public struct CopyConflict {
     public enum Decision: Sendable {
-        case replace, keepBoth, keepBothAll, skip, skipAll
+        case replace, replaceAll, keepBoth, keepBothAll, skip, skipAll
     }
 
     public typealias Resolve = @Sendable (_ target: URL, _ canReplace: Bool) async -> Decision
@@ -77,17 +77,19 @@ public struct CopyConflict {
         do {
             try publish(to: target)
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
-            let canReplace = remainingDecision == nil ? try Self.canReplace(target, source: source) : false
+            let canReplace = remainingDecision == nil || remainingDecision == .replace
+                ? try Self.canReplace(target, source: source) : false
             let decision: Decision
-            if let remainingDecision {
+            if let remainingDecision, remainingDecision != .replace || canReplace {
                 decision = remainingDecision
             } else {
                 decision = await resolve(target, canReplace)
             }
             try await checkpoint()
             switch decision {
-            case .replace:
+            case .replace, .replaceAll:
                 guard canReplace, try Self.canReplace(target, source: source) else { throw error }
+                if decision == .replaceAll { remainingDecision = .replace }
                 try publish(to: target, replacing: true)
             case .keepBoth, .keepBothAll:
                 if case .keepBothAll = decision { remainingDecision = .keepBoth }

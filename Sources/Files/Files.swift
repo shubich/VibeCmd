@@ -11,6 +11,14 @@ public struct Entry: Identifiable, Hashable, Sendable, Codable {
     public var format: String? { folder ? nil : FileFormat.fromFilename(name) }
     public var nameWithoutExtension: String { folder ? name : FileFormat.basename(name) }
 
+    public func directoryForNavigation() throws -> URL? {
+        if folder { return id }
+        guard try id.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true else { return nil }
+        let target = id.resolvingSymlinksInPath()
+        let values = try target.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        return values.isDirectory == true && values.isPackage != true ? target : nil
+    }
+
     public static func read(_ directory: URL, hidden: Bool) throws -> [Entry] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey]
         let urls = try FileManager.default.contentsOfDirectory(
