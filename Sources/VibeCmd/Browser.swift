@@ -53,6 +53,7 @@ struct Browser: View {
         static let outerInset: CGFloat = 6
         static let innerInset: CGFloat = 7
         static let spacing: CGFloat = 8
+        static let format: CGFloat = 64
         static let size: CGFloat = 72
         static let date: CGFloat = 130
     }
@@ -84,6 +85,7 @@ struct Browser: View {
             HStack(spacing: Columns.spacing) {
                 if !model.grid { Color.clear.frame(width: iconSize) }
                 sortButton(.name)
+                if appearance.showFileFormat { sortButton(.format, width: Columns.format) }
                 sortButton(.size, width: Columns.size)
                 sortButton(.date, width: Columns.date)
             }
@@ -397,16 +399,22 @@ struct Browser: View {
     private func cell(_ entry: Entry) -> some View {
         let selected = model.selection.contains(entry.id)
         let layout = model.grid ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: Columns.spacing))
+        let title = !model.grid && appearance.showFileFormat ? entry.nameWithoutExtension : entry.name
         return layout {
             Thumbnail(entry: entry, size: iconSize, preview: model.grid && appearance.showPreviews,
                       archived: model.readOnly)
                 .id(model.grid && appearance.showPreviews ? iconSize : 0)
-            Text(entry.name).lineLimit(model.grid ? 2 : 1).truncationMode(.middle)
+            Text(title).lineLimit(model.grid ? 2 : 1).truncationMode(.middle)
+                .help(entry.name)
                 .font(model.grid ? .body : .system(size: appearance.listFont))
                 .multilineTextAlignment(model.grid ? .center : .leading)
                 .frame(maxWidth: .infinity, alignment: model.grid ? .center : .leading)
             if !model.grid {
                 Group {
+                    if appearance.showFileFormat {
+                        Text(entry.format ?? "—").truncationMode(.tail)
+                            .frame(width: Columns.format, alignment: .trailing)
+                    }
                     Text(entry.size.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "—")
                         .frame(width: Columns.size, alignment: .trailing)
                     Text(entry.modified?.formatted(date: .numeric, time: .shortened) ?? "")

@@ -273,6 +273,25 @@ final class PaneTests: XCTestCase {
     }
 
     @MainActor
+    func testGridSortsByFormatInBothDirectionsWithFoldersFirst() async throws {
+        try await withTemporaryPane { pane, root in
+            pane.grid = true
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("z.folder"), withIntermediateDirectories: false)
+            for name in ["a.png", "b.jpg", "c.JPEG", "README"] {
+                try Data().write(to: root.appendingPathComponent(name))
+            }
+            pane.load(root)
+            try await waitForLoad(pane)
+            XCTAssertNil(pane.error)
+
+            pane.sort(by: .format)
+            XCTAssertEqual(pane.visible.map(\.name), ["z.folder", "b.jpg", "c.JPEG", "a.png", "README"])
+            pane.sort(by: .format)
+            XCTAssertEqual(pane.visible.map(\.name), ["z.folder", "a.png", "c.JPEG", "b.jpg", "README"])
+        }
+    }
+
+    @MainActor
     func testRefreshAppliesHiddenFilesAndSortingAndDropsRemovedSelection() async throws {
         try await withTemporaryPane { pane, root in
             let folder = root.appendingPathComponent("folder", isDirectory: true)

@@ -480,6 +480,23 @@ final class FilesTests: XCTestCase {
         XCTAssertEqual(try Entry.read(root, hidden: false).map(\.name), ["out"])
     }
 
+    func testFileListFormatsUseExtensionsWithoutTreatingFoldersAsFiles() throws {
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("example.jpg"), withIntermediateDirectories: false)
+        for name in ["photo.jPeG", "notes.TXT", "README", "archive.tar.gz", ".gitignore"] {
+            try Data().write(to: root.appendingPathComponent(name))
+        }
+        let entries = try Entry.read(root, hidden: true)
+        let formats = Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
+            entry.format.map { (entry.name, $0) }
+        })
+        XCTAssertEqual(formats, ["photo.jPeG": "JPEG", "notes.TXT": "TXT", "archive.tar.gz": "GZ"])
+        let displayNames = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0.nameWithoutExtension) })
+        XCTAssertEqual(displayNames, [
+            "example.jpg": "example.jpg", "photo.jPeG": "photo", "notes.TXT": "notes",
+            "README": "README", "archive.tar.gz": "archive.tar", ".gitignore": ".gitignore"
+        ])
+    }
+
     func testCreateTextDocumentAddsExtensionAndDoesNotOverwrite() throws {
         try FileAction.createText(root, "notes").run([])
         let document = root.appendingPathComponent("notes.txt")

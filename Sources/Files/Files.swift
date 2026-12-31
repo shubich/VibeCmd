@@ -8,6 +8,8 @@ public struct Entry: Identifiable, Hashable, Sendable, Codable {
     public let size: Int?
     public let modified: Date?
     public var name: String { id.lastPathComponent }
+    public var format: String? { folder ? nil : FileFormat.fromFilename(name) }
+    public var nameWithoutExtension: String { folder ? name : FileFormat.basename(name) }
 
     public static func read(_ directory: URL, hidden: Bool) throws -> [Entry] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey]
@@ -31,6 +33,22 @@ public struct Entry: Identifiable, Hashable, Sendable, Codable {
 extension Entry {
     public init(directory: URL) {
         self.init(id: directory, folder: true, size: nil, modified: nil)
+    }
+}
+
+public enum FileFormat {
+    public static func basename(_ filename: String) -> String {
+        let path = filename as NSString
+        return path.pathExtension.isEmpty ? filename : path.deletingPathExtension
+    }
+
+    public static func fromFilename(_ filename: String) -> String? {
+        let suffix = (filename as NSString).pathExtension.uppercased()
+        switch suffix {
+        case "": return nil
+        case "JPG", "JPEG": return "JPEG"
+        default: return suffix
+        }
     }
 }
 

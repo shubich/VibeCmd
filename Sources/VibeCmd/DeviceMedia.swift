@@ -7,6 +7,20 @@ struct DeviceFile: Identifiable {
     let file: ICCameraFile
     var id: ObjectIdentifier { ObjectIdentifier(file) }
     var name: String { file.name ?? file.originalFilename ?? "Без имени" }
+    var format: String? {
+        FileFormat.fromFilename(name) ?? file.originalFilename.flatMap(FileFormat.fromFilename)
+    }
+
+    var folders: [String] {
+        var names: [String] = []
+        var visited: Set<ObjectIdentifier> = []
+        var parent = file.parentFolder
+        while let folder = parent, visited.insert(ObjectIdentifier(folder)).inserted {
+            if let name = folder.name, !name.isEmpty { names.append(name) }
+            parent = folder.parentFolder
+        }
+        return names.reversed()
+    }
 }
 
 struct DeviceCopyResult {
@@ -75,12 +89,19 @@ enum DeviceRequest {
 
 @MainActor @Observable
 final class DeviceCatalog: NSObject {
+    enum ViewMode: Hashable { case foldersOrMonths, format, all }
+
     private let browser = ICDeviceBrowser()
     private var closing: Set<ObjectIdentifier> = []
     private var visible = false
     private(set) var devices: [ICCameraDevice] = []
     private(set) var current: ICCameraDevice?
     private(set) var files: [DeviceFile] = []
+    private(set) var groups: DeviceMediaGrouping<DeviceFile>?
+    private(set) var formatGroups: DeviceMediaGrouping<DeviceFile>?
+    var viewMode = ViewMode.foldersOrMonths
+    var groupPath: [DeviceMediaGrouping<DeviceFile>.Group] = []
+    private var isAndroid = false
     private(set) var ready = false
     private(set) var restricted = false
     private(set) var failure: String?
@@ -112,6 +133,11 @@ final class DeviceCatalog: NSObject {
         close()
         failure = nil
         current = camera
+        let vendor = Int(camera.usbVendorID)
+        let names = [camera.name, camera.productKind].compactMap { $0 }
+        isAndroid = AndroidMediaDevice.matches(vendor: vendor, names: names) || (vendor != 0x05ac &&
+            AndroidMediaDevice.matches(vendor: vendor, names: AndroidMediaDevice.usbProductNames(
+                vendor: vendor, product: Int(camera.usbProductID))))
         restricted = camera.isAccessRestrictedAppleDevice
         if !closing.contains(ObjectIdentifier(camera)) { beginSession(camera) }
     }
@@ -147,12 +173,33 @@ final class DeviceCatalog: NSObject {
         ready = false
         restricted = false
         files = []
+        groups = nil
+        formatGroups = nil
+        viewMode = .foldersOrMonths
+        groupPath = []
+        isAndroid = false
     }
 
     private func update(_ camera: ICCameraDevice) {
         guard ready, !restricted, current === camera else { return }
         files = (camera.mediaFiles ?? []).compactMap { ($0 as? ICCameraFile).map(DeviceFile.init) }
             .sorted { ($0.file.creationDate ?? .distantPast) > ($1.file.creationDate ?? .distantPast) }
+        guard isAndroid else { return }
+        var paths: [ObjectIdentifier: [String]] = [:]
+        var visited: Set<ObjectIdentifier> = []
+        func index(_ items: [ICCameraItem], at path: [String]) {
+            for item in items where visited.insert(ObjectIdentifier(item)).inserted {
+                if let folder = item as? ICCameraFolder {
+                    let nested = folder.name.flatMap { $0.isEmpty ? nil : path + [$0] } ?? path
+                    index(folder.contents ?? [], at: nested)
+                } else if !path.isEmpty {
+                    paths[ObjectIdentifier(item)] = path
+                }
+            }
+        }
+        index(camera.contents ?? [], at: [])
+        groups = DeviceMediaGrouping(files.map { ($0, paths[$0.id] ?? $0.folders, $0.file.creationDate) })
+        formatGroups = DeviceMediaGrouping(formats: files.map { ($0, $0.format) })
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
@@ -208,6 +255,8 @@ final class DeviceCatalog: NSObject {
         guard current === device else { return }
         restricted = true
         files = []
+        groups = nil
+        formatGroups = nil
     }
 
     func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) { update(camera) }
@@ -311,16 +360,46 @@ extension DeviceCatalog: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {}
 
 @MainActor
 struct DeviceMediaView: View {
+    private typealias GroupKey = DeviceMediaGrouping<DeviceFile>.Group
+
+    private enum Row: Identifiable {
+        enum ID: Hashable {
+            case group(GroupKey)
+            case file(ObjectIdentifier)
+        }
+
+        case group(GroupKey)
+        case file(DeviceFile)
+
+        var id: ID {
+            switch self {
+            case .group(let group): .group(group)
+            case .file(let file): .file(file.id)
+            }
+        }
+    }
+
     let catalog: DeviceCatalog
     @Binding var selection: Set<ObjectIdentifier>
     let activate: () -> Void
     @State private var thumbnail: NSImage?
     @State private var previewMessage = ""
+    @State private var columnCustomization = TableColumnCustomization<Row>()
+    private var appearance = FileAppearance()
 
     private var copying: Bool { catalog.copyDestination != nil }
+    private var grouping: DeviceMediaGrouping<DeviceFile>? {
+        switch catalog.viewMode {
+        case .foldersOrMonths: catalog.groups
+        case .format: catalog.formatGroups
+        case .all: nil
+        }
+    }
+    private var currentPath: [GroupKey] { grouping?.existingPath(catalog.groupPath) ?? [] }
+    private var visibleFiles: [DeviceFile] { grouping?.files(at: currentPath) ?? catalog.files }
     private var preview: DeviceFile? {
         guard selection.count == 1, let id = selection.first else { return nil }
-        return catalog.files.first { $0.id == id }
+        return visibleFiles.first { $0.id == id }
     }
 
     var body: some View {
@@ -336,6 +415,10 @@ struct DeviceMediaView: View {
         .padding(10)
         .onChange(of: catalog.current) { selection = [] }
         .onChange(of: catalog.restricted) { if catalog.restricted { selection = [] } }
+        .onChange(of: visibleFiles.map(\.id), initial: true) { _, ids in selection.formIntersection(ids) }
+        .onChange(of: appearance.showFileFormat, initial: true) { _, visible in
+            columnCustomization[visibility: "format"] = visible ? .visible : .hidden
+        }
         .task(id: preview?.id) { await loadThumbnail(preview) }
     }
 
@@ -352,18 +435,8 @@ struct DeviceMediaView: View {
             ContentUnavailableView("Нет доступных фото и видео", systemImage: "photo.on.rectangle")
         } else {
             VStack(spacing: 8) {
-                Table(catalog.files, selection: Binding(
-                    get: { selection },
-                    set: { selection = $0; if !$0.isEmpty { activate() } }
-                )) {
-                    TableColumn("Имя", value: \.name).width(min: 100, ideal: 180)
-                    TableColumn("Дата") { item in
-                        if let date = item.file.creationDate { Text(date, format: .dateTime.day().month().year()) }
-                    }.width(95)
-                    TableColumn("Размер") { item in
-                        Text(ByteCountFormatter.string(fromByteCount: item.file.fileSize, countStyle: .file))
-                    }.width(85)
-                }
+                if let groups = catalog.groups { groupControls(usesFolders: groups.usesFolders) }
+                mediaTable
                 if preview != nil {
                     Group {
                         if let thumbnail {
@@ -377,6 +450,82 @@ struct DeviceMediaView: View {
                 }
             }.disabled(copying)
         }
+    }
+
+    private func groupControls(usesFolders: Bool) -> some View {
+        HStack(spacing: 8) {
+            if !currentPath.isEmpty {
+                Button("На уровень выше", systemImage: "chevron.left") {
+                    navigate(to: Array(currentPath.dropLast()))
+                }.labelStyle(.iconOnly).help("На уровень выше")
+                Text(currentPath.map(\.title).joined(separator: " / "))
+                    .lineLimit(1).truncationMode(.head)
+            }
+            Spacer()
+            Picker("Вид медиатеки", selection: Binding(
+                get: { catalog.viewMode },
+                set: { catalog.viewMode = $0; navigate(to: []) }
+            )) {
+                Text(usesFolders ? "Папки" : "По месяцам").tag(DeviceCatalog.ViewMode.foldersOrMonths)
+                Text("По формату").tag(DeviceCatalog.ViewMode.format)
+                Text("Все файлы").tag(DeviceCatalog.ViewMode.all)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+        }
+    }
+
+    private var mediaTable: some View {
+        let path = currentPath
+        let folders = (grouping?.children(at: path) ?? []).map(Row.group)
+        return Table(folders + visibleFiles.map(Row.file), selection: Binding(
+            get: { Set(selection.map(Row.ID.file)) },
+            set: { ids in
+                selection = Set(ids.compactMap { if case .file(let id) = $0 { id } else { nil } })
+                if !selection.isEmpty { activate() }
+            }
+        ), columnCustomization: $columnCustomization) {
+            TableColumn("Имя") { row in
+                switch row {
+                case .group(let group):
+                    Button {
+                        navigate(to: path + [group])
+                    } label: {
+                        HStack {
+                            Label(group.title, systemImage: group.icon)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                case .file(let item):
+                    Text(appearance.showFileFormat ? FileFormat.basename(item.name) : item.name)
+                        .help(item.name)
+                }
+            }.width(min: 100, ideal: 180)
+            TableColumn("Формат") { row in
+                if case .file(let item) = row { Text(item.format ?? "—") }
+            }
+            .width(70)
+            .customizationID("format")
+            .defaultVisibility(.hidden)
+            .disabledCustomizationBehavior(.visibility)
+            TableColumn("Дата") { row in
+                if case .file(let item) = row, let date = item.file.creationDate {
+                    Text(date, format: .dateTime.day().month().year())
+                }
+            }.width(95)
+            TableColumn("Размер") { row in
+                if case .file(let item) = row {
+                    Text(ByteCountFormatter.string(fromByteCount: item.file.fileSize, countStyle: .file))
+                }
+            }.width(85)
+        }
+    }
+
+    private func navigate(to path: [GroupKey]) {
+        catalog.groupPath = path
+        selection = []
+        activate()
     }
 
     private func loadThumbnail(_ item: DeviceFile?) async {

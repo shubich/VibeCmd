@@ -2,7 +2,7 @@ import SwiftUI
 import Files
 
 enum Order: String, CaseIterable {
-    case name = "Имя", size = "Размер", date = "Изменён"
+    case name = "Имя", format = "Формат", size = "Размер", date = "Изменён"
 }
 
 @MainActor @Observable
@@ -46,7 +46,7 @@ final class Pane {
     }
 
     func sort(by field: Order) {
-        ascending = order == field ? !ascending : field == .name
+        ascending = order == field ? !ascending : field == .name || field == .format
         order = field
         entries = Self.sorted(entries, by: order, ascending: ascending)
         filter()
@@ -60,6 +60,15 @@ final class Pane {
         entries.sorted { a, b in
             if a.folder != b.folder { return a.folder }
             let (lhs, rhs) = ascending ? (a, b) : (b, a)
+            if order == .format {
+                switch (lhs.format, rhs.format) {
+                case let (left?, right?) where left != right:
+                    return left.localizedStandardCompare(right) == .orderedAscending
+                case (_?, nil): return ascending
+                case (nil, _?): return !ascending
+                default: break
+                }
+            }
             if order == .size, lhs.size != rhs.size { return (lhs.size ?? -1) < (rhs.size ?? -1) }
             if order == .date, lhs.modified != rhs.modified {
                 return (lhs.modified ?? .distantPast) < (rhs.modified ?? .distantPast)

@@ -6,6 +6,7 @@ struct FileAppearance: DynamicProperty {
     @AppStorage("listFont") var listFont = 13.0
     @AppStorage("showPreviews") var showPreviews = true
     @AppStorage("alternateRows") var alternateRows = false
+    @AppStorage("showMediaFormat") var showFileFormat = false
 }
 
 struct Preferences: View {
@@ -21,6 +22,7 @@ struct Preferences: View {
                 slider("Высота строки", appearance.$listHeight, 22...46, step: 2)
                 slider("Размер шрифта", appearance.$listFont, 11...17, step: 1)
                 Toggle("Чередовать фон строк", isOn: appearance.$alternateRows)
+                Toggle("Показывать колонку «Формат»", isOn: appearance.$showFileFormat)
             }
             Section {
                 Button("Восстановить стандартные настройки") {
@@ -29,13 +31,14 @@ struct Preferences: View {
                     appearance.listFont = 13
                     appearance.showPreviews = true
                     appearance.alternateRows = false
+                    appearance.showFileFormat = false
                 }
             } footer: {
                 Text("Изменения сразу применяются к обеим панелям.")
             }
         }
         .formStyle(.grouped)
-        .frame(width: 450, height: 390)
+        .frame(width: 450, height: 420)
     }
 
     private func slider(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, step: Double) -> some View {
