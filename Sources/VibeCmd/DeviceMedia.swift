@@ -357,7 +357,6 @@ struct DeviceMediaView: View {
                         Text(ByteCountFormatter.string(fromByteCount: item.file.fileSize, countStyle: .file))
                     }.width(85)
                 }
-                .background(DeviceTableActivation(activate: activate).allowsHitTesting(false))
                 if preview != nil {
                     Group {
                         if let thumbnail {
@@ -392,35 +391,6 @@ struct DeviceMediaView: View {
             previewMessage = error is DeviceRequestTimeout
                 ? "Устройство не ответило на запрос миниатюры."
                 : "Миниатюра недоступна через USB."
-        }
-    }
-}
-
-private struct DeviceTableActivation: NSViewRepresentable {
-    let activate: () -> Void
-
-    func makeNSView(context: Context) -> Surface { Surface() }
-    func updateNSView(_ view: Surface, context: Context) { view.activate = activate }
-
-    final class Surface: NSView {
-        var activate: (() -> Void)?
-        private var monitor: Any?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
-            }
-            guard window != nil else { return }
-            // Clicking an already selected native table row need not update its selection binding.
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                if let self, let window = self.window, event.window === window,
-                   self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)) {
-                    self.activate?()
-                }
-                return event
-            }
         }
     }
 }

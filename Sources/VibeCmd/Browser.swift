@@ -39,8 +39,7 @@ struct Browser: View {
             else { fileContents }
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .simultaneousGesture(TapGesture().onEnded { if !active { activate() } },
-                             including: deviceMedia == nil ? .all : .subviews)
+        .background(PaneActivation { if !active { activate() } }.allowsHitTesting(false))
         .onAppear { updateVolumes() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in updateVolumes() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in updateVolumes() }
@@ -329,6 +328,37 @@ struct Browser: View {
         .background(selected ? (active ? Color.accentColor : Color.secondary.opacity(0.2)) : .clear,
                     in: RoundedRectangle(cornerRadius: model.grid ? 10 : 5))
         .contentShape(Rectangle())
+    }
+}
+
+private struct PaneActivation: NSViewRepresentable {
+    let activate: () -> Void
+
+    func makeNSView(context: Context) -> Surface { Surface() }
+
+    func updateNSView(_ view: Surface, context: Context) {
+        view.activate = context.environment.isEnabled ? activate : nil
+    }
+
+    final class Surface: NSView {
+        var activate: (() -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                if let self, let window = self.window, event.window === window,
+                   self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)) {
+                    self.activate?()
+                }
+                return event
+            }
+        }
     }
 }
 
