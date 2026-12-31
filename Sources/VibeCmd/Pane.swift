@@ -14,11 +14,14 @@ final class Pane {
     var selection = Set<URL>()
     private var anchor: URL?
     private var cursor: URL?
-    var grid: Bool
+    var grid: Bool {
+        didSet { defaults.set(grid, forKey: "\(key).grid") }
+    }
     @ObservationIgnored var gridColumns = 1
     var hidden = false
     var loading = false
     var error: String?
+    private(set) var offlineFolder: URL?
     var search = "" {
         didSet {
             filter()
@@ -39,12 +42,18 @@ final class Pane {
     func archiveNeedsPassword(for entry: Entry) -> Bool { archiveIndex?.needsPassword(for: entry) == true }
     private var pendingRead: Task<([Entry], [URL: Entry], ArchiveIndex?), Error>?
     private var request = UUID()
+    private var hasRequestedLoad = false
     private let key: String
+    private let defaults: UserDefaults
+    private let home: URL
 
-    init(_ key: String, grid: Bool) {
+    init(_ key: String, grid: Bool, defaults: UserDefaults = .standard,
+         home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.key = key
-        location = UserDefaults.standard.url(forKey: key) ?? FileManager.default.homeDirectoryForCurrentUser
-        self.grid = grid
+        self.defaults = defaults
+        self.home = home
+        location = Self.savedFolder(in: defaults, key: key) ?? home
+        self.grid = defaults.object(forKey: "\(key).grid") == nil ? grid : defaults.bool(forKey: "\(key).grid")
     }
 
     func sort(by field: Order) {
@@ -139,14 +148,52 @@ final class Pane {
         let mount = volume.standardizedFileURL
         let parent = mount.deletingLastPathComponent()
         let current = location.standardizedFileURL.path
-        if current == mount.path || current.hasPrefix(mount.path + "/") {
-            load(parent)
+        if Self.isWithin(location, volume: mount) {
+            if let saved = Self.savedFolder(in: defaults, key: key), Self.isWithin(saved, volume: mount) {
+                offlineFolder = saved
+            }
+            load(parent, mode: .fallback)
         } else if current == parent.path {
-            load()
+            if !loading { load() }
         }
     }
 
+    func volumeDidMount(_ volume: URL) {
+        if !loading, let offlineFolder, Self.isWithin(offlineFolder, volume: volume) { retryOfflineFolder() }
+    }
+
+    private static func isWithin(_ folder: URL, volume: URL) -> Bool {
+        folder.standardizedFileURL.pathComponents.starts(with: volume.standardizedFileURL.pathComponents)
+    }
+
+    private static func savedFolder(in defaults: UserDefaults, key: String) -> URL? {
+        defaults.url(forKey: key).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    }
+
+    func restore() {
+        guard !hasRequestedLoad else { return }
+        load(location, mode: .restore)
+    }
+
+    func refreshIfIdle() {
+        guard !loading else { return }
+        if hasRequestedLoad { load() }
+        else { restore() }
+    }
+
+    func retryOfflineFolder() {
+        if let offlineFolder { load(offlineFolder, mode: .restore) }
+    }
+
+    private enum LoadMode { case normal, restore, fallback }
+
     func load(_ destination: URL? = nil, direction: Direction = .normal, archive: URL? = nil, revealing item: URL? = nil) {
+        load(destination, direction: direction, archive: archive, revealing: item, mode: .normal)
+    }
+
+    private func load(_ destination: URL?, direction: Direction = .normal, archive: URL? = nil,
+                      revealing item: URL? = nil, mode: LoadMode) {
+        hasRequestedLoad = true
         let url = destination ?? location
         let current = archiveIndex?.root
         let inside = current.map { url.path == $0.path || url.path.hasPrefix($0.path + "/") } ?? false
@@ -177,17 +224,22 @@ final class Pane {
                     if old.url.deletingLastPathComponent().standardizedFileURL.path == url.standardizedFileURL.path {
                         folderToSelect = result.first { $0.folder && $0.name == old.url.lastPathComponent }?.id
                     }
-                    switch direction {
-                    case .normal: back.append(old); forward.removeAll()
-                    case .previous: back.removeLast(); forward.append(old)
-                    case .next: forward.removeLast(); back.append(old)
+                    if mode == .normal || (mode == .restore && offlineFolder != nil) {
+                        switch direction {
+                        case .normal: back.append(old); forward.removeAll()
+                        case .previous: back.removeLast(); forward.append(old)
+                        case .next: forward.removeLast(); back.append(old)
+                        }
                     }
                     location = url
-                    if archive == nil { UserDefaults.standard.set(url, forKey: key) }
                     search = ""
                     selection.removeAll()
                     anchor = nil
                     cursor = nil
+                }
+                if destination != nil, archive == nil, mode != .fallback {
+                    defaults.set(url, forKey: key)
+                    offlineFolder = nil
                 }
                 archiveIndex = archive
                 byURL = index
@@ -201,6 +253,13 @@ final class Pane {
                 }
             } catch {
                 guard token == request else { return }
+                if mode == .restore, url.standardizedFileURL.path != home.standardizedFileURL.path {
+                    offlineFolder = url
+                    if url == location {
+                        load(home, mode: .fallback)
+                        return
+                    }
+                }
                 if url == location {
                     entries = []
                     visible = []

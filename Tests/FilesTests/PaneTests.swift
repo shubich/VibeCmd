@@ -68,6 +68,76 @@ final class PaneTests: XCTestCase {
         while pane.loading { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(pane.location, root)
         XCTAssertNil(pane.error)
+        XCTAssertEqual(pane.offlineFolder, child)
+        XCTAssertEqual(UserDefaults.standard.url(forKey: key)?.path, child.path)
+
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        pane.volumeDidMount(volume)
+        while pane.loading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(pane.location, child)
+        XCTAssertNil(pane.offlineFolder)
+    }
+
+    @MainActor
+    func testSessionFallsBackWithoutLosingTheSavedFolderOrPaneLayouts() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        let missing = home.appendingPathComponent("Missing", isDirectory: true)
+        let available = home.appendingPathComponent("Available", isDirectory: true)
+        try FileManager.default.createDirectory(at: available, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: home)
+        }
+        defaults.set(missing, forKey: "left")
+        defaults.set(available, forKey: "right")
+        Pane("left", grid: false, defaults: defaults, home: home).grid = true
+        Pane("right", grid: true, defaults: defaults, home: home).grid = false
+
+        let left = Pane("left", grid: false, defaults: defaults, home: home)
+        let right = Pane("right", grid: true, defaults: defaults, home: home)
+        XCTAssertTrue(left.grid)
+        XCTAssertFalse(right.grid)
+        right.restore()
+        left.restore()
+        left.refreshIfIdle()
+        while left.loading || right.loading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(right.location, available)
+        XCTAssertNil(right.error)
+        XCTAssertEqual(left.location, home)
+        XCTAssertEqual(left.offlineFolder, missing)
+        XCTAssertEqual(defaults.url(forKey: "left")?.path, missing.path)
+        XCTAssertTrue(left.back.isEmpty)
+        XCTAssertNil(left.error)
+
+        left.retryOfflineFolder()
+        while left.loading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNotNil(left.error)
+        XCTAssertEqual(left.location, home)
+        XCTAssertEqual(defaults.url(forKey: "left")?.path, missing.path)
+
+        left.load(home)
+        while left.loading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(defaults.url(forKey: "left"), home)
+        XCTAssertNil(left.offlineFolder)
+    }
+
+    @MainActor
+    func testFavoritesNormalizePathsAndPersistEvenWhenUnreachable() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = URL(fileURLWithPath: "/Volumes/\(suite)/Photos", isDirectory: true)
+        let alias = folder.appendingPathComponent("Other/..", isDirectory: true)
+        let favorites = FavoriteFolders(defaults: defaults)
+        favorites.toggle(alias)
+
+        let restored = FavoriteFolders(defaults: defaults)
+        XCTAssertEqual(restored.paths, [folder.path])
+        XCTAssertTrue(restored.contains(folder))
+        restored.remove(folder.path)
+        XCTAssertTrue(FavoriteFolders(defaults: defaults).paths.isEmpty)
     }
 
     @MainActor

@@ -5,6 +5,7 @@ import Files
 @MainActor
 struct Browser: View {
     @Bindable var model: Pane
+    let favorites: FavoriteFolders
     let active: Bool
     var focus: FocusState<Bool?>.Binding
     let side: Bool
@@ -93,6 +94,15 @@ struct Browser: View {
             .frame(height: 26)
             .background(Color.secondary.opacity(0.06))
             Divider()
+            if let offlineFolder = model.offlineFolder {
+                HStack {
+                    Label("Папка недоступна: \(offlineFolder.path)", systemImage: "externaldrive.badge.exclamationmark")
+                        .lineLimit(1).truncationMode(.head).help(offlineFolder.path)
+                    Spacer()
+                    Button("Повторить") { model.retryOfflineFolder() }.disabled(model.loading)
+                }
+                .font(.callout).foregroundStyle(.secondary).padding(10)
+            }
             if let error = model.error {
                 HStack {
                     Text(error).foregroundStyle(.red).textSelection(.enabled)
@@ -180,6 +190,7 @@ struct Browser: View {
                 Button("Фото и видео с USB-устройства…", systemImage: "camera", action: showDeviceMedia)
             } label: { Image(systemName: "externaldrive") }
                 .menuStyle(.borderlessButton).fixedSize().help("Папки и диски")
+            favoritesMenu
             if deviceMedia != nil {
                 Button("Вернуться к папке", systemImage: "chevron.left", action: hideDeviceMedia)
                 Label("Фото и видео с USB-устройства", systemImage: "camera")
@@ -193,6 +204,33 @@ struct Browser: View {
         .frame(maxHeight: .infinity)
         .background(active ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07))
         .overlay(alignment: .top) { if active { Color.accentColor.frame(height: 2) } }
+    }
+
+    private var favoritesMenu: some View {
+        let pinned = deviceMedia == nil && !model.readOnly && favorites.contains(model.location)
+        return Menu {
+            Button(pinned ? "Убрать текущую папку из избранного" : "Добавить текущую папку в избранное",
+                   systemImage: pinned ? "star.slash" : "star") { favorites.toggle(model.location) }
+                .disabled(model.readOnly || deviceMedia != nil || model.loading)
+            if !favorites.paths.isEmpty {
+                Divider()
+                ForEach(favorites.paths, id: \.self) { path in
+                    Button(path) {
+                        activate()
+                        selectFolder(URL(fileURLWithPath: path, isDirectory: true))
+                    }
+                }
+                Divider()
+                Menu("Удалить из избранного", systemImage: "star.slash") {
+                    ForEach(favorites.paths, id: \.self) { path in
+                        Button(path) { favorites.remove(path) }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: pinned ? "star.fill" : "star")
+        }
+        .menuStyle(.borderlessButton).fixedSize().help("Избранное").accessibilityLabel("Избранное")
     }
 
     private var fileControls: some View {

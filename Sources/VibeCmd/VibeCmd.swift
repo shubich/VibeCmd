@@ -130,7 +130,8 @@ struct Commander: View {
     let deviceCatalog: DeviceCatalog
     @State private var left = Pane("left", grid: false)
     @State private var right = Pane("right", grid: true)
-    @State private var rightActive = false
+    @State private var favorites = FavoriteFolders()
+    @AppStorage("rightPaneActive") private var rightActive = false
     @AppStorage("singlePane") private var singlePane = false
     @State private var splitRatio: CGFloat = 0.5
     @State private var deviceSide: Bool?
@@ -343,7 +344,8 @@ struct Commander: View {
             failureButtons
         } message: { Text(failure ?? "") }
         .onAppear {
-            refresh()
+            left.restore()
+            right.restore()
             focus = deviceSide == rightActive ? nil : rightActive
             if deviceSide != nil { deviceCatalog.show() }
         }
@@ -358,12 +360,20 @@ struct Commander: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if !busy && prompt == nil { refresh() }
+            if !busy && prompt == nil {
+                left.refreshIfIdle()
+                right.refreshIfIdle()
+            }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { notification in
             guard let volume = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
             left.volumeDidUnmount(volume)
             right.volumeDidUnmount(volume)
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { notification in
+            guard let volume = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
+            left.volumeDidMount(volume)
+            right.volumeDidMount(volume)
         }
     }
 
@@ -460,7 +470,7 @@ struct Commander: View {
         let media = deviceSide == rightSide
             ? DeviceMediaView(catalog: deviceCatalog, selection: $deviceSelection, activate: { activate(rightSide) })
             : nil
-        return Browser(model: model, active: rightActive == rightSide, focus: $focus, side: rightSide,
+        return Browser(model: model, favorites: favorites, active: rightActive == rightSide, focus: $focus, side: rightSide,
                 previewedItem: previewSource?.pane === model ? preview : nil,
                 activate: { activate(rightSide) },
                 swap: singlePane ? nil : { activate(!rightSide) },
