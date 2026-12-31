@@ -133,7 +133,7 @@ struct Commander: View {
     @State private var deviceSide: Bool?
     @State private var deviceSelection: Set<ObjectIdentifier> = []
     @State private var prompt: Command?
-    @State private var pendingCopy: (urls: [URL], items: [DeviceFile], names: [String], directory: URL)?
+    @State private var pendingCopy: (urls: [URL], items: [DeviceFile], names: [String], directory: URL, archive: ArchiveSelection?)?
     @State private var input = ""
     @State private var preview: URL?
     @State private var previewSource: (pane: Pane, items: [URL])?
@@ -261,13 +261,14 @@ struct Commander: View {
             activate(rightActive)
         }) { action in
             if action == .copy, let request = pendingCopy {
-                CopyDialog(names: request.names, directory: request.directory) { directory in
+                CopyDialog(names: request.names, directory: request.directory, fromArchive: request.archive != nil) { directory, password in
                     prompt = nil
                     guard Set(request.items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
                         failure = "Выбранные файлы больше недоступны."
                         return
                     }
-                    startCopy(request.urls, items: request.items, names: request.names, to: directory)
+                    startCopy(request.urls, items: request.items, names: request.names, to: directory,
+                              archive: request.archive, password: password)
                 }
             } else if action == .extract, let source = active.selectedArchive {
                 ExtractionDialog(source: source) { target, password in
@@ -470,7 +471,7 @@ struct Commander: View {
             return action == .server ||
                 (action == .copy && deviceCatalog.copyDestination == nil && !selectedDeviceFiles.isEmpty)
         }
-        if active.readOnly && action != .path && action != .server { return false }
+        if active.readOnly && ![.path, .server, .copy].contains(action) { return false }
         return switch action {
         case .rename: !active.selected.isEmpty
         case .batchRename: active.selected.count > 1
@@ -526,7 +527,8 @@ struct Commander: View {
         let otherIsFolder = !singlePane && (fromDevice || deviceSide == nil) && !other.readOnly
         let directory = otherIsFolder ? other.location :
             (active.readOnly ? FileManager.default.homeDirectoryForCurrentUser : active.location)
-        pendingCopy = (entries.map(\.id), items, names, directory)
+        let archive = active.archiveRoot.map { ArchiveSelection(archive: $0, entries: entries) }
+        pendingCopy = (entries.map(\.id), items, names, directory, fromDevice ? nil : archive)
         prompt = .copy
     }
 
@@ -570,7 +572,8 @@ struct Commander: View {
         }
     }
 
-    private func startCopy(_ urls: [URL], items: [DeviceFile], names: [String], to directory: URL) {
+    private func startCopy(_ urls: [URL], items: [DeviceFile], names: [String], to directory: URL,
+                           archive: ArchiveSelection? = nil, password: String? = nil) {
         let fromDevice = !items.isEmpty
         let resolve: CopyConflict.Resolve = { target, canReplace in
             await Self.copyConflictDecision(for: target, canReplace: canReplace)
@@ -612,8 +615,13 @@ struct Commander: View {
                     let (updates, continuation) = AsyncStream<FileCopyProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
                     let worker = Task.detached(priority: .userInitiated) {
                         defer { continuation.finish() }
-                        try await CopyConflict.copy(urls, to: directory, control: control, resolve: resolve, undo: undo) {
-                            continuation.yield($0)
+                        if let archive {
+                            try await archive.copy(to: directory, password: password, control: control,
+                                                   resolve: resolve, undo: undo) { continuation.yield($0) }
+                        } else {
+                            try await CopyConflict.copy(urls, to: directory, control: control, resolve: resolve, undo: undo) {
+                                continuation.yield($0)
+                            }
                         }
                     }
                     for await update in updates { report(update) }

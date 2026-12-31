@@ -269,6 +269,7 @@ struct Browser: View {
         model.selectContext(entry.id)
         if model.readOnly {
             if entry.folder { menu.addItem(FileMenuItem("Открыть") { open(entry) }) }
+            menu.addItem(FileMenuItem(Command.copy.rawValue) { perform(.copy) })
             menu.addItem(FileMenuItem("На уровень выше") { up() })
             menu.addItem(copyPathItem(for: entry.id))
             return menu

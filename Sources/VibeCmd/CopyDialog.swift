@@ -3,15 +3,18 @@ import SwiftUI
 struct CopyDialog: View {
     let names: [String]
     let directory: URL
-    let copy: (URL) -> Void
+    let fromArchive: Bool
+    let copy: (URL, String?) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var path: String
     @State private var error: String?
+    @State private var password = ""
 
-    init(names: [String], directory: URL, copy: @escaping (URL) -> Void) {
+    init(names: [String], directory: URL, fromArchive: Bool, copy: @escaping (URL, String?) -> Void) {
         self.names = names
         self.directory = directory
         self.copy = copy
+        self.fromArchive = fromArchive
         _path = State(initialValue: directory.path)
     }
 
@@ -24,6 +27,7 @@ struct CopyDialog: View {
                 TextField("Папка назначения", text: $path)
                 Button("Обзор…", action: browse)
             }
+            if fromArchive { SecureField("Пароль архива (если нужен)", text: $password) }
             if let error {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
@@ -54,7 +58,7 @@ struct CopyDialog: View {
             error = "Укажите существующую папку назначения."
             return
         }
-        copy(destination)
+        copy(destination, password.isEmpty ? nil : password)
     }
 
     private func browse() {

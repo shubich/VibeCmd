@@ -123,7 +123,7 @@ public final class CopyControl: @unchecked Sendable {
         }
     }
 
-    fileprivate func checkpoint() throws {
+    func checkpoint() throws {
         try condition.withLock {
             while paused && !cancelled { condition.wait() }
             if cancelled { throw CancellationError() }

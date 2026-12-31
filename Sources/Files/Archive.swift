@@ -114,29 +114,103 @@ public enum ArchiveExtraction {
     public static func extract(_ archive: URL, to target: URL, password: String? = nil) throws {
         try publishArchiveOutput(at: target) { output in
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
-            // Foundation can shorten /private/var to /var, which libarchive sees as a symlink.
-            guard let resolved = realpath(output.path, nil) else {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            try unpack(archive, into: output, password: password) { $0 }
+        }
+    }
+
+    static func unpack(_ archive: URL, into output: URL, password: String?,
+                       destination: ([Substring]) throws -> [Substring]?) throws {
+        // Foundation can shorten /private/var to /var, which libarchive sees as a symlink.
+        guard let resolved = realpath(output.path, nil) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { free(resolved) }
+        let root = String(cString: resolved)
+        let flags = ARCHIVE_EXTRACT_NO_OVERWRITE | ARCHIVE_EXTRACT_TIME |
+            ARCHIVE_EXTRACT_SECURE_SYMLINKS | ARCHIVE_EXTRACT_SECURE_NODOTDOT
+        try ArchiveReader.visit(archive, password: password) { reader, header, path, original in
+            guard let parts = try destination(original) else { return archive_read_data_skip(reader) }
+            let type = archive_entry_filetype(header)
+            guard archive_entry_symlink(header) == nil, archive_entry_hardlink(header) == nil,
+                  type == S_IFDIR || type == S_IFREG else {
+                throw ArchiveError("Распаковка ссылок и специальных файлов не поддерживается: \(path)")
             }
-            defer { free(resolved) }
-            let root = String(cString: resolved)
-            let flags = ARCHIVE_EXTRACT_NO_OVERWRITE | ARCHIVE_EXTRACT_TIME |
-                ARCHIVE_EXTRACT_SECURE_SYMLINKS | ARCHIVE_EXTRACT_SECURE_NODOTDOT
-            try ArchiveReader.visit(archive, password: password) { reader, header, path, parts in
-                let type = archive_entry_filetype(header)
-                guard archive_entry_symlink(header) == nil, archive_entry_hardlink(header) == nil,
-                      type == S_IFDIR || type == S_IFREG else {
-                    throw ArchiveError("Распаковка ссылок и специальных файлов не поддерживается: \(path)")
-                }
-                if parts.isEmpty && type == S_IFDIR { return archive_read_data_skip(reader) }
-                guard !parts.isEmpty else { throw CocoaError(.fileReadInvalidFileName) }
-                let destination = root + "/" + parts.joined(separator: "/")
-                if type == S_IFREG && FileManager.default.fileExists(atPath: destination) {
-                    throw ArchiveError("Повторяющееся имя в архиве: \(path)")
-                }
-                archive_entry_copy_pathname(header, destination)
-                return archive_read_extract(reader, header, Int32(flags))
+            if parts.isEmpty && type == S_IFDIR { return archive_read_data_skip(reader) }
+            guard !parts.isEmpty else { throw CocoaError(.fileReadInvalidFileName) }
+            let pathOnDisk = root + "/" + parts.joined(separator: "/")
+            if type == S_IFREG && FileManager.default.fileExists(atPath: pathOnDisk) {
+                throw ArchiveError("Повторяющееся имя в архиве: \(path)")
             }
+            archive_entry_copy_pathname(header, pathOnDisk)
+            return archive_read_extract(reader, header, Int32(flags))
+        }
+    }
+}
+
+public struct ArchiveSelection: Sendable {
+    public let archive: URL
+    public let entries: [Entry]
+
+    public init(archive: URL, entries: [Entry]) {
+        self.archive = archive
+        self.entries = entries
+    }
+
+    public func copy(to directory: URL, password: String?, control: CopyControl,
+                     resolve: @escaping CopyConflict.Resolve, undo: FileUndoLog,
+                     progress: (FileCopyProgress) -> Void) async throws {
+        let staged = try materialize(in: directory, password: password, control: control)
+        defer { withExtendedLifetime(staged) {} }
+        var conflicts = CopyConflict(resolve: resolve)
+        for (index, item) in staged.items.enumerated() {
+            progress(.init(index: index, fraction: nil))
+            _ = try await conflicts.publish(item, to: directory, source: archive, control: control, undo: undo)
+            progress(.init(index: index, fraction: 1))
+        }
+    }
+
+    public func materialize(in directory: URL, password: String?, control: CopyControl? = nil) throws -> Materialized {
+        let root = archive.pathComponents
+        let parents = Set(entries.map { $0.id.deletingLastPathComponent().path })
+        guard !entries.isEmpty, parents.count == 1,
+              entries.allSatisfy({ $0.id.pathComponents.starts(with: root) && $0.id.pathComponents.count > root.count })
+        else { throw ArchiveError("Проверьте выбранные объекты в архиве.") }
+        let parent = entries[0].id.pathComponents.dropLast().dropFirst(root.count).map { $0[...] }
+        let selected = Dictionary(grouping: entries, by: \.name)
+        guard selected.count == entries.count else { throw ArchiveError("Повторяющиеся имена в выборе.") }
+        let staged = try Materialized(directory: directory, entries: entries)
+        try ArchiveExtraction.unpack(archive, into: staged.directory, password: password) { parts in
+            try control?.checkpoint()
+            let suffix = parts.dropFirst(parent.count)
+            guard parts.starts(with: parent), let first = suffix.first,
+                  let entry = selected[String(first)]?.first, entry.folder || suffix.count == 1 else { return nil }
+            return Array(suffix)
+        }
+        for (entry, item) in zip(entries, staged.items) {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: item.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue == entry.folder else {
+                throw ArchiveError("Объект «\(item.lastPathComponent)» отсутствует или изменился в архиве.")
+            }
+        }
+        return staged
+    }
+
+    public final class Materialized: Sendable {
+        fileprivate let directory: URL
+        public let items: [URL]
+
+        fileprivate init(directory: URL, entries: [Entry]) throws {
+            let staging = directory.appendingPathComponent(".VibeCmd-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
+                                                     attributes: [.posixPermissions: 0o700])
+            self.directory = staging
+            items = entries.map { staging.appendingPathComponent($0.name, isDirectory: $0.folder) }
+        }
+
+        deinit {
+            do { try FileManager.default.removeItem(at: directory) }
+            catch { NSLog("VibeCmd: не удалось удалить временную папку: %@", error.localizedDescription) }
         }
     }
 }
