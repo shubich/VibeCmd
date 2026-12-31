@@ -161,8 +161,16 @@ struct Commander: View {
                 previewSource?.pane.select(id)
                 if previewKeyMonitor == nil {
                     previewKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                        guard event.window is QLPreviewPanel else { return event }
-                        return Self.quickLookNavigationEvent(event)
+                        guard let panel = event.window as? QLPreviewPanel, let source = previewSource,
+                              let direction = Self.quickLookRowDirection(event)
+                        else { return event }
+                        if let index = Self.quickLookRowIndex(from: panel.currentPreviewItemIndex, direction: direction,
+                                                             columns: source.pane.grid ? source.pane.gridColumns : 1,
+                                                             count: source.items.count) {
+                            panel.currentPreviewItemIndex = index
+                            preview = source.items[index]
+                        }
+                        return nil
                     }
                 }
             } else {
@@ -215,22 +223,20 @@ struct Commander: View {
         }
     }
 
-    static func quickLookNavigationEvent(_ event: NSEvent) -> NSEvent {
-        guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
-        let keyCode: Int
-        let character: Int
-        switch Int(event.keyCode) {
-        case kVK_UpArrow: (keyCode, character) = (kVK_LeftArrow, NSLeftArrowFunctionKey)
-        case kVK_DownArrow: (keyCode, character) = (kVK_RightArrow, NSRightArrowFunctionKey)
-        default: return event
+    static func quickLookRowDirection(_ event: NSEvent) -> Int? {
+        guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return nil }
+        return switch Int(event.keyCode) {
+        case kVK_UpArrow: -1
+        case kVK_DownArrow: 1
+        default: nil
         }
-        guard let scalar = UnicodeScalar(character) else { return event }
-        let characters = String(scalar)
-        return NSEvent.keyEvent(with: .keyDown, location: event.locationInWindow,
-                               modifierFlags: event.modifierFlags, timestamp: event.timestamp,
-                               windowNumber: event.windowNumber, context: nil, characters: characters,
-                               charactersIgnoringModifiers: characters, isARepeat: event.isARepeat,
-                               keyCode: UInt16(keyCode)) ?? event
+    }
+
+    static func quickLookRowIndex(from index: Int, direction: Int, columns: Int, count: Int) -> Int? {
+        let indices = 0..<count
+        guard indices.contains(index) else { return nil }
+        let next = index + direction * columns
+        return indices.contains(next) ? next : nil
     }
 
     private func pane(_ model: Pane, rightSide: Bool) -> some View {

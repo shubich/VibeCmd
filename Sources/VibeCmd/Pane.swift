@@ -15,6 +15,7 @@ final class Pane {
     private var anchor: URL?
     private var cursor: URL?
     var grid: Bool
+    @ObservationIgnored var gridColumns = 1
     var hidden = false
     var loading = false
     var error: String?

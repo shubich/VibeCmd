@@ -46,7 +46,8 @@ struct Browser: View {
     }
 
     private var fileContents: some View {
-        VStack(spacing: 0) {
+        let tileWidth = appearance.thumbnailSize + 36
+        return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Фильтр", text: $model.search).textFieldStyle(.plain)
@@ -73,8 +74,13 @@ struct Browser: View {
                 }.padding(10)
             }
             GeometryReader { geometry in
-                contents(model.visible, columns: max(1, Int((geometry.size.width - 16) / (appearance.thumbnailSize + 36))),
+                contents(model.visible, columns: Self.gridColumns(for: geometry.size.width, tileWidth: tileWidth),
                          height: geometry.size.height)
+            }
+            .onGeometryChange(for: Int.self) { geometry in
+                Self.gridColumns(for: geometry.size.width, tileWidth: tileWidth)
+            } action: { columns in
+                model.gridColumns = columns
             }
             Divider()
             HStack {
@@ -88,6 +94,10 @@ struct Browser: View {
                 if model.hidden { Image(systemName: "eye.slash") }
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).frame(height: 28)
         }
+    }
+
+    private nonisolated static func gridColumns(for width: CGFloat, tileWidth: CGFloat) -> Int {
+        max(1, Int((width - 16) / tileWidth))
     }
 
     private func sortButton(_ order: Order, width: CGFloat? = nil) -> some View {

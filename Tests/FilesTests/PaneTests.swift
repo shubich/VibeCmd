@@ -6,23 +6,22 @@ import Files
 
 final class PaneTests: XCTestCase {
     @MainActor
-    func testQuickLookMapsVerticalArrowsToHorizontalNavigation() throws {
+    func testQuickLookVerticalArrowsPreserveTheColumn() throws {
         func key(_ code: Int, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                                           timestamp: 0, windowNumber: 0, context: nil, characters: "",
                                           charactersIgnoringModifiers: "", isARepeat: true, keyCode: UInt16(code)))
         }
 
-        let previous = Commander.quickLookNavigationEvent(try key(kVK_UpArrow))
-        XCTAssertEqual(Int(previous.keyCode), kVK_LeftArrow)
-        XCTAssertEqual(previous.characters?.unicodeScalars.first?.value, UInt32(NSLeftArrowFunctionKey))
-        let next = Commander.quickLookNavigationEvent(try key(kVK_DownArrow))
-        XCTAssertEqual(Int(next.keyCode), kVK_RightArrow)
-        XCTAssertEqual(next.characters?.unicodeScalars.first?.value, UInt32(NSRightArrowFunctionKey))
-        XCTAssertTrue(next.isARepeat)
-
-        let modified = try key(kVK_DownArrow, modifiers: .command)
-        XCTAssertTrue(Commander.quickLookNavigationEvent(modified) === modified)
+        let up = try XCTUnwrap(Commander.quickLookRowDirection(try key(kVK_UpArrow)))
+        let down = try XCTUnwrap(Commander.quickLookRowDirection(try key(kVK_DownArrow)))
+        XCTAssertEqual(Commander.quickLookRowIndex(from: 4, direction: up, columns: 3, count: 8), 1)
+        XCTAssertEqual(Commander.quickLookRowIndex(from: 4, direction: down, columns: 3, count: 8), 7)
+        XCTAssertNil(Commander.quickLookRowIndex(from: 1, direction: up, columns: 3, count: 8))
+        XCTAssertNil(Commander.quickLookRowIndex(from: 5, direction: down, columns: 3, count: 8))
+        XCTAssertEqual(Commander.quickLookRowIndex(from: 4, direction: down, columns: 1, count: 8), 5)
+        XCTAssertNil(Commander.quickLookRowDirection(try key(kVK_DownArrow, modifiers: .command)))
+        XCTAssertNil(Commander.quickLookRowDirection(try key(kVK_RightArrow)))
     }
 
     func testMarqueeSelectsIntersectingTilesNotAnIndexRange() {
