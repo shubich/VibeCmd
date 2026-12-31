@@ -14,6 +14,77 @@ final class FilesTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
     }
 
+    func testCopyProgressTracksFilesAndDoesNotOverwrite() throws {
+        let fm = FileManager.default
+        let file = root.appendingPathComponent("file")
+        let folder = root.appendingPathComponent("folder")
+        let destination = root.appendingPathComponent("copies")
+        try Data([1, 2, 3]).write(to: file)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: file)
+
+        let operation = FileAction.copy(destination)
+        var updates: [FileCopyProgress] = []
+        try operation.run([file, folder]) { updates.append($0) }
+        XCTAssertEqual(updates.first?.fraction, 0)
+        XCTAssertEqual(updates.filter { $0.fraction == 1 }.map(\.index), [0, 1])
+        XCTAssertNil(updates.first { $0.index == 1 }?.fraction)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: destination.appendingPathComponent("folder/link").path), file.path)
+
+        try Data([4]).write(to: file)
+        updates.removeAll()
+        XCTAssertThrowsError(try operation.run([file]) { updates.append($0) })
+        XCTAssertFalse(updates.contains { $0.fraction == 1 })
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("file")), Data([1, 2, 3]))
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: destination.path)), ["file", "folder"])
+    }
+
+    func testCancelStopsCopyAndKeepsCompletedFiles() throws {
+        let destination = root.appendingPathComponent("copies")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let sources = try ["first", "second", "third"].map { name in
+            let file = root.appendingPathComponent(name)
+            try Data([1, 2, 3]).write(to: file)
+            return file
+        }
+        let control = CopyControl()
+        XCTAssertThrowsError(try FileAction.copy(destination).run(sources, copyControl: control) { update in
+            if update.index == 1 { control.cancel() }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["first"])
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("first")), Data([1, 2, 3]))
+    }
+
+    func testPauseAndResumeBetweenFiles() async throws {
+        let destination = root.appendingPathComponent("copies")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let sources = try ["first", "second"].map { name in
+            let file = root.appendingPathComponent(name)
+            try Data([1]).write(to: file)
+            return file
+        }
+        let control = CopyControl()
+        let paused = expectation(description: "First copy completed and the batch was paused")
+        let startedWhilePaused = expectation(description: "Second file started while paused")
+        startedWhilePaused.isInverted = true
+        let worker = Task.detached {
+            try FileAction.copy(destination).run(sources, copyControl: control) { update in
+                if update.index == 0, update.fraction == 1 {
+                    control.setPaused(true)
+                    paused.fulfill()
+                } else if update.index == 1, update.fraction == 0, control.isPaused {
+                    startedWhilePaused.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [paused], timeout: 1)
+        await fulfillment(of: [startedWhilePaused], timeout: 0.05)
+        control.setPaused(false)
+        try await worker.value
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: destination.path)), ["first", "second"])
+    }
+
     func testFolderSizeIncludesHiddenAndNestedFilesButDoesNotFollowLinks() async throws {
         let nested = root.appendingPathComponent(".nested")
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)

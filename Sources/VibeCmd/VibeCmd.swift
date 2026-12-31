@@ -77,6 +77,11 @@ struct Commander: View {
     @Environment(\.openWindow) private var openWindow
     @State private var failure: String?
     @State private var busy = false
+    @State private var copyStatus: (names: [String], destination: URL, progress: FileCopyProgress, fromDevice: Bool)?
+    @State private var copyControl: CopyControl?
+    @State private var copyTask: Task<Void, Never>?
+    @State private var copyPaused = false
+    @State private var copyCancelling = false
     @FocusState private var focus: Bool?
 
     private var active: Pane { rightActive ? right : left }
@@ -128,7 +133,21 @@ struct Commander: View {
             }
         }
         .disabled(busy)
-        .overlay { if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) } }
+        .overlay {
+            if let status = copyStatus {
+                CopyProgressView(names: status.names, destination: status.destination, progress: status.progress,
+                                 fromDevice: status.fromDevice, paused: copyPaused, cancelling: copyCancelling,
+                                 togglePause: {
+                                     copyPaused.toggle()
+                                     copyControl?.setPaused(copyPaused)
+                                 }, cancel: {
+                                     copyCancelling = true
+                                     copyControl?.cancel()
+                                     copyTask?.cancel()
+                                 })
+            }
+            else if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) }
+        }
         .onExitCommand { if deviceActive { deviceSelection.removeAll() } }
         .quickLookPreview($preview)
         .sheet(item: $prompt, onDismiss: { activate(rightActive) }) { action in
@@ -288,14 +307,30 @@ struct Commander: View {
             failure = "Не удалось определить выбранную папку."
             return
         }
-        if fromDevice {
-            guard Set(items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
-                failure = "Выбранные файлы больше недоступны."
-                return
+        guard !fromDevice || Set(items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
+            failure = "Выбранные файлы больше недоступны."
+            return
+        }
+        func report(_ progress: FileCopyProgress) {
+            copyStatus = (names, directory, progress, fromDevice)
+        }
+        let control = CopyControl()
+        copyControl = control
+        busy = true
+        report(FileCopyProgress(index: 0, fraction: nil))
+        copyTask = Task {
+            defer {
+                copyStatus = nil
+                copyControl = nil
+                copyTask = nil
+                copyPaused = false
+                copyCancelling = false
+                busy = false
+                if !fromDevice { refresh() }
             }
-            Task {
-                do {
-                    let result = try await deviceCatalog.copy(items, to: directory)
+            do {
+                if fromDevice {
+                    let result = try await deviceCatalog.copy(items, to: directory, control: control, progress: report)
                     deviceSelection.subtract(result.copied)
                     if !result.failures.isEmpty {
                         let shown = result.failures.prefix(5).joined(separator: "\n")
@@ -305,11 +340,20 @@ struct Commander: View {
                         let stopped = skipped > 0 ? "\nНе обработано после остановки: \(skipped)." : ""
                         failure = "Скопировано: \(result.copied.count) из \(items.count).\n\n\(shown)\(more)\(stopped)"
                     }
-                } catch { failure = error.localizedDescription }
+                } else {
+                    let urls = entries.map(\.id)
+                    let (updates, continuation) = AsyncStream<FileCopyProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+                    let worker = Task.detached(priority: .userInitiated) {
+                        defer { continuation.finish() }
+                        try FileAction.copy(directory).run(urls, copyControl: control) { continuation.yield($0) }
+                    }
+                    for await update in updates { report(update) }
+                    try await worker.value
+                }
+            } catch is CancellationError {
+            } catch {
+                failure = error.localizedDescription
             }
-        } else {
-            let urls = entries.map(\.id)
-            execute { try FileAction.copy(directory).run(urls) }
         }
     }
 

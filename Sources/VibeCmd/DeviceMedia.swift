@@ -22,6 +22,7 @@ enum DeviceRequest {
     @MainActor
     static func wait<Value: Sendable>(
         idleTimeout: Duration,
+        onProgress: ((Double?) -> Void)? = nil,
         start: (@escaping @Sendable (Result<Value, Error>) -> Void) -> Progress?
     ) async throws -> Value {
         try Task.checkCancellation()
@@ -36,8 +37,16 @@ enum DeviceRequest {
             let clock = ContinuousClock()
             var lastProgress = progress?.completedUnitCount
             var deadline = clock.now.advanced(by: idleTimeout)
+            let interval: Duration = onProgress == nil ? .seconds(1) : .milliseconds(100)
             while !Task.isCancelled {
-                do { try await Task.sleep(until: min(deadline, clock.now.advanced(by: .seconds(1))), clock: clock) }
+                if let onProgress {
+                    if let progress, progress.totalUnitCount > 0 {
+                        onProgress(min(max(progress.fractionCompleted, 0), 0.99))
+                    } else {
+                        onProgress(nil)
+                    }
+                }
+                do { try await Task.sleep(until: min(deadline, clock.now.advanced(by: interval)), clock: clock) }
                 catch { return }
                 let completed = progress?.completedUnitCount
                 if completed != lastProgress {
@@ -208,7 +217,8 @@ final class DeviceCatalog: NSObject {
     func cameraDevice(_ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?, for item: ICCameraItem, error: Error?) {}
     func cameraDevice(_ camera: ICCameraDevice, didReceiveMetadata metadata: [AnyHashable: Any]?, for item: ICCameraItem, error: Error?) {}
 
-    func copy(_ items: [DeviceFile], to directory: URL) async throws -> DeviceCopyResult {
+    func copy(_ items: [DeviceFile], to directory: URL, control: CopyControl? = nil,
+              progress: ((FileCopyProgress) -> Void)? = nil) async throws -> DeviceCopyResult {
         guard copyDestination == nil else { throw CocoaError(.fileWriteUnknown) }
         guard let camera = current else { throw CocoaError(.fileReadNoSuchFile) }
         copyDestination = directory
@@ -225,14 +235,28 @@ final class DeviceCatalog: NSObject {
             catch { Logger(subsystem: "local.vibecmd.app", category: "DeviceMedia").error("Import cleanup: \(error.localizedDescription)") }
         }
         var result = DeviceCopyResult()
-        for item in items {
+        for (index, item) in items.enumerated() {
             do {
+                while control?.isPaused == true { try await Task.sleep(for: .milliseconds(100)) }
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                break
+            }
+            do {
+                progress?(FileCopyProgress(index: index, fraction: nil))
                 try checkAccess(to: camera)
                 let download = staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
                 try manager.createDirectory(at: download, withIntermediateDirectories: false)
-                let file = try await downloadFile(item.file, to: download)
+                let file = try await downloadFile(item.file, to: download, onProgress: progress.map { report in
+                    { report(FileCopyProgress(index: index, fraction: $0)) }
+                })
+                try Task.checkCancellation()
                 try FileAction.move(directory).run([file])
                 result.copied.insert(item.id)
+                progress?(FileCopyProgress(index: index, fraction: 1))
+            } catch where Task.isCancelled {
+                camera.cancelDownload()
+                break
             } catch {
                 let detail = (error as? ICReturn)?.code == .downloadFailed
                     ? "iPhone не отдал файл по USB (−9934)."
@@ -247,8 +271,8 @@ final class DeviceCatalog: NSObject {
         return result
     }
 
-    private func downloadFile(_ file: ICCameraFile, to download: URL) async throws -> URL {
-        let filename: String = try await DeviceRequest.wait(idleTimeout: .seconds(30)) { complete in
+    private func downloadFile(_ file: ICCameraFile, to download: URL, onProgress: ((Double?) -> Void)?) async throws -> URL {
+        let filename: String = try await DeviceRequest.wait(idleTimeout: .seconds(30), onProgress: onProgress) { complete in
             file.requestDownload(options: [
                 .downloadsDirectoryURL: download,
                 .overwrite: false,
@@ -301,7 +325,6 @@ struct DeviceMediaView: View {
             }.disabled(catalog.devices.isEmpty || copying)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if copying { ProgressView("Копирование…").controlSize(.small) }
         }
         .padding(10)
         .onChange(of: catalog.current) { selection = [] }

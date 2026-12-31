@@ -1,0 +1,76 @@
+import Files
+import SwiftUI
+
+struct CopyProgressView: View {
+    let names: [String]
+    let destination: URL
+    let progress: FileCopyProgress
+    var fromDevice = false
+    var paused = false
+    var cancelling = false
+    var togglePause: () -> Void = {}
+    var cancel: () -> Void = {}
+
+    private var pausesAfterObject: Bool { fromDevice || progress.fraction == nil }
+
+    private var pauseStatus: String {
+        if cancelling { return "Отмена…" }
+        if !paused { return "" }
+        if pausesAfterObject && progress.fraction != 1 { return "Пауза после текущего объекта" }
+        return "На паузе"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Копирование", systemImage: "doc.on.doc").font(.headline)
+            Text("Куда: \(destination.path)")
+                .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                .help(destination.path)
+            if names.count > 1 {
+                let overall = (Double(progress.index) + (progress.fraction ?? 0)) / Double(names.count)
+                ProgressView(value: overall) {
+                    Text("Общий прогресс")
+                } currentValueLabel: {
+                    HStack {
+                        Text("Объект \(progress.index + 1) из \(names.count)")
+                        Spacer()
+                        percent(overall)
+                    }.monospacedDigit()
+                }
+            }
+            let name = names[progress.index]
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Текущий объект: \(name)")
+                    .lineLimit(1).truncationMode(.middle).help(name)
+                ProgressView(value: progress.fraction)
+                    .frame(height: 12)
+                    .accessibilityLabel("Текущий объект: \(name)")
+                Group {
+                    if let fraction = progress.fraction {
+                        percent(fraction).monospacedDigit()
+                    } else {
+                        Text("Ожидание данных…")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            HStack {
+                Text(pauseStatus).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(paused ? "Продолжить" : "Пауза", action: togglePause)
+                    .disabled(cancelling || (!paused && pausesAfterObject && progress.index == names.count - 1))
+                    .help(pausesAfterObject ? "Пауза после текущего объекта" : "Приостановить копирование")
+                Button("Отменить", action: cancel).disabled(cancelling)
+            }
+        }
+        .progressViewStyle(.linear)
+        .tint(.blue)
+        .frame(width: 410, alignment: .leading)
+        .padding(24)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func percent(_ fraction: Double) -> Text {
+        Text(fraction, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
+    }
+}

@@ -37,4 +37,42 @@ final class DeviceRequestTests: XCTestCase {
         XCTAssertEqual(value, 5)
         XCTAssertFalse(progress.isCancelled)
     }
+
+    @MainActor
+    func testDownloadReportsFractionWhileWaitingForReply() async throws {
+        let progress = Progress(totalUnitCount: 10)
+        progress.completedUnitCount = 4
+        var reply: (@Sendable (Result<Int, Error>) -> Void)?
+        let value: Int = try await DeviceRequest.wait(idleTimeout: .seconds(1), onProgress: { fraction in
+            XCTAssertEqual(fraction, 0.4)
+            reply?(.success(4))
+        }) {
+            reply = $0
+            return progress
+        }
+        XCTAssertEqual(value, 4)
+    }
+
+    @MainActor
+    func testCancellingDownloadStopsWaitingAndCancelsNativeProgress() async {
+        let progress = Progress(totalUnitCount: 10)
+        let (started, notification) = AsyncStream<Void>.makeStream()
+        let download = Task {
+            let _: Int = try await DeviceRequest.wait(idleTimeout: .seconds(1)) { _ in
+                notification.yield(())
+                notification.finish()
+                return progress
+            }
+        }
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        download.cancel()
+        do {
+            try await download.value
+            XCTFail("Cancelled downloads should not succeed")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+            XCTAssertTrue(progress.isCancelled)
+        }
+    }
 }

@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import OSLog
 
 public struct Entry: Identifiable, Hashable, Sendable, Codable {
     public let id: URL
@@ -58,6 +60,47 @@ public struct FolderSize: Sendable {
     }
 }
 
+public struct FileCopyProgress: Sendable {
+    public let index: Int
+    public let fraction: Double?
+
+    public init(index: Int, fraction: Double?) {
+        self.index = index
+        self.fraction = fraction
+    }
+}
+
+public final class CopyControl: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var paused = false
+    private var cancelled = false
+
+    public init() {}
+
+    public var isPaused: Bool { condition.withLock { paused } }
+
+    public func setPaused(_ value: Bool) {
+        condition.withLock {
+            paused = value
+            if !paused { condition.broadcast() }
+        }
+    }
+
+    public func cancel() {
+        condition.withLock {
+            cancelled = true
+            condition.broadcast()
+        }
+    }
+
+    fileprivate func checkpoint() throws {
+        try condition.withLock {
+            while paused && !cancelled { condition.wait() }
+            if cancelled { throw CancellationError() }
+        }
+    }
+}
+
 public enum FileAction: Sendable {
     case copy(URL), move(URL), rename(String), create(URL, String), trash
 
@@ -68,13 +111,15 @@ public enum FileAction: Sendable {
         return directory.appendingPathComponent(name, isDirectory: false)
     }
 
-    public func run(_ sources: [URL]) throws {
+    public func run(_ sources: [URL], copyControl: CopyControl? = nil,
+                    copyProgress: ((FileCopyProgress) -> Void)? = nil) throws {
         let fm = FileManager.default
         if case let .create(directory, name) = self {
             try fm.createDirectory(at: child(name, in: directory), withIntermediateDirectories: false)
             return
         }
-        for source in sources {
+        for (index, source) in sources.enumerated() {
+            if case .copy = self { try copyControl?.checkpoint() }
             switch self {
             case .copy(let directory), .move(let directory):
                 var relationship = FileManager.URLRelationship.other
@@ -89,7 +134,13 @@ public enum FileAction: Sendable {
                 }
                 let target = try child(source.lastPathComponent, in: directory)
                 if case .copy = self {
-                    try fm.copyItem(at: source, to: target)
+                    if copyProgress != nil || copyControl != nil {
+                        try copyWithProgress(source, to: target, control: copyControl) {
+                            copyProgress?(FileCopyProgress(index: index, fraction: $0))
+                        }
+                    } else {
+                        try fm.copyItem(at: source, to: target)
+                    }
                 } else {
                     try fm.moveItem(at: source, to: target)
                 }
@@ -101,5 +152,79 @@ public enum FileAction: Sendable {
                 break
             }
         }
+    }
+
+    private func copyWithProgress(_ source: URL, to target: URL, control: CopyControl?,
+                                  report: @escaping (Double?) -> Void) throws {
+        let fm = FileManager.default
+        let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        if values.isRegularFile == true, values.isSymbolicLink != true, let size = values.fileSize, size > 0 {
+            report(0)
+            let staging = target.deletingLastPathComponent()
+                .appendingPathComponent(".VibeCmd-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer {
+                do { try fm.removeItem(at: staging) }
+                catch { Logger(subsystem: "local.vibecmd.app", category: "Files").error("Copy cleanup: \(error.localizedDescription)") }
+            }
+            let temporary = staging.appendingPathComponent(target.lastPathComponent)
+            try NativeFileCopy.run(source, to: temporary, size: size, control: control, report: report)
+            try control?.checkpoint()
+            try fm.moveItem(at: temporary, to: target)
+        } else {
+            report(nil)
+            try control?.checkpoint()
+            try fm.copyItem(at: source, to: target)
+        }
+        report(1)
+    }
+}
+
+private final class NativeFileCopy {
+    private let size: Int
+    private let control: CopyControl?
+    private let report: (Double?) -> Void
+    private var lastUpdate = ContinuousClock.now
+
+    private init(size: Int, control: CopyControl?, report: @escaping (Double?) -> Void) {
+        self.size = size
+        self.control = control
+        self.report = report
+    }
+
+    static func run(_ source: URL, to target: URL, size: Int, control: CopyControl?,
+                    report: @escaping (Double?) -> Void) throws {
+        guard let state = copyfile_state_alloc() else { throw POSIXError(.ENOMEM) }
+        defer { copyfile_state_free(state) }
+        let context = NativeFileCopy(size: size, control: control, report: report)
+        let callback: copyfile_callback_t = { what, stage, state, _, _, context in
+            if stage == COPYFILE_ERR { return COPYFILE_QUIT }
+            if what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS, let context {
+                let copy = Unmanaged<NativeFileCopy>.fromOpaque(context).takeUnretainedValue()
+                do { try copy.control?.checkpoint() }
+                catch { return COPYFILE_QUIT }
+                copy.update(state)
+            }
+            return COPYFILE_CONTINUE
+        }
+        try control?.checkpoint()
+        try withExtendedLifetime(context) {
+            guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeRawPointer.self)) == 0,
+                  copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(context).toOpaque()) == 0,
+                  copyfile(source.path, target.path, state, UInt32(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_EXCL | COPYFILE_NOFOLLOW)) == 0 else {
+                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                if code == .ECANCELED { throw CancellationError() }
+                throw POSIXError(code)
+            }
+        }
+    }
+
+    private func update(_ state: copyfile_state_t?) {
+        let now = ContinuousClock.now
+        guard lastUpdate.duration(to: now) >= .milliseconds(100) else { return }
+        var bytes: off_t = 0
+        guard copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &bytes) == 0 else { return }
+        lastUpdate = now
+        report(min(Double(bytes) / Double(size), 0.99))
     }
 }
