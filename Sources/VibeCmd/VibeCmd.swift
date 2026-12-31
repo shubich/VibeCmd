@@ -430,13 +430,23 @@ struct Commander: View {
                     deviceSelection.removeAll()
                     deviceCatalog.hide()
                     activate(rightSide)
-                })
+                }, inactiveTab: singlePane ? inactiveTab(oppositeOf: rightSide) : nil)
             .frame(minWidth: Self.minimumPaneWidth, maxWidth: .infinity)
             .frame(width: width)
     }
 
-    private func activate(_ rightSide: Bool) {
-        guard !singlePane || rightActive == rightSide else { return }
+    private func inactiveTab(oppositeOf rightSide: Bool) -> Browser.InactiveTab {
+        let otherSide = !rightSide
+        let otherPane = otherSide ? right : left
+        let showsDevice = deviceSide == otherSide
+        return Browser.InactiveTab(side: otherSide,
+                                   title: showsDevice ? "Фото и видео с USB-устройства" : otherPane.location.path,
+                                   showsDevice: showsDevice,
+                                   activate: { activate(otherSide, switchingTab: true) })
+    }
+
+    private func activate(_ rightSide: Bool, switchingTab: Bool = false) {
+        guard switchingTab || !singlePane || rightActive == rightSide else { return }
         rightActive = rightSide
         // The native device table takes focus on mouse-down; clearing it here can consume the first click.
         if deviceSide != rightSide { focus = rightSide }

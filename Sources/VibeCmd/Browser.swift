@@ -19,10 +19,35 @@ struct Browser: View {
     let showDeviceMedia: () -> Void
     let deviceMedia: DeviceMediaView?
     let hideDeviceMedia: () -> Void
+    let inactiveTab: InactiveTab?
     @State private var volumes: [URL] = []
     private var appearance = FileAppearance()
     private var iconSize: CGFloat { model.grid ? appearance.thumbnailSize : appearance.listHeight - 8 }
     private var cellHeight: CGFloat { model.grid ? appearance.thumbnailSize + 46 : appearance.listHeight }
+
+    struct InactiveTab: View {
+        let side: Bool
+        let title: String
+        let showsDevice: Bool
+        let activate: () -> Void
+
+        var body: some View {
+            Button(action: activate) {
+                HStack(spacing: 10) {
+                    Image(systemName: showsDevice ? "camera" : "folder")
+                    Text(title).lineLimit(1).truncationMode(.head)
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(Color.secondary.opacity(0.07))
+            .accessibilityLabel(side ? "Правая панель" : "Левая панель")
+            .accessibilityValue(title)
+            .help(title)
+        }
+    }
 
     private enum Columns {
         static let outerInset: CGFloat = 6
@@ -34,7 +59,7 @@ struct Browser: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            controls
+            header
             Divider()
             if let deviceMedia { deviceMedia }
             else { fileContents }
@@ -120,6 +145,24 @@ struct Browser: View {
         volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: .skipHiddenVolumes) ?? []
     }
 
+    private var header: some View {
+        Group {
+            if let inactiveTab {
+                GeometryReader { geometry in
+                    let width = geometry.size.width / 2
+                    HStack(spacing: 0) {
+                        if side { inactiveTab.frame(width: width) }
+                        controls.frame(width: width)
+                        if !side { inactiveTab.frame(width: width) }
+                    }
+                }
+            } else {
+                controls
+            }
+        }
+        .frame(height: 42)
+    }
+
     private var controls: some View {
         HStack(spacing: 10) {
             Menu {
@@ -138,13 +181,14 @@ struct Browser: View {
             if deviceMedia != nil {
                 Button("Вернуться к папке", systemImage: "chevron.left", action: hideDeviceMedia)
                 Label("Фото и видео с USB-устройства", systemImage: "camera")
-                    .labelStyle(.titleAndIcon).fontWeight(.semibold)
+                    .labelStyle(.titleAndIcon).fontWeight(.semibold).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 fileControls
             }
         }
-        .buttonStyle(.plain).labelStyle(.iconOnly).padding(.horizontal, 10).frame(height: 42)
+        .buttonStyle(.plain).labelStyle(.iconOnly).padding(.horizontal, 10)
+        .frame(maxHeight: .infinity)
         .background(active ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07))
         .overlay(alignment: .top) { if active { Color.accentColor.frame(height: 2) } }
     }
@@ -164,6 +208,8 @@ struct Browser: View {
                 Text(model.location.path).lineLimit(1).truncationMode(.head).fontWeight(.semibold)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.menuStyle(.borderlessButton).help(model.location.path)
+            Button("Копировать путь", systemImage: "link") { copyPath(model.location) }
+                .fixedSize().help("Копировать путь")
             Picker("Вид", selection: $model.grid) {
                 Image(systemName: "list.bullet").tag(false)
                 Image(systemName: "square.grid.2x2").tag(true)
@@ -266,15 +312,17 @@ struct Browser: View {
     }
 
     private func copyPathItem(for url: URL) -> NSMenuItem {
-        let item = FileMenuItem("Копировать путь") {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            if !pasteboard.setString(url.path, forType: .string) {
-                model.error = "Не удалось скопировать путь в буфер обмена."
-            }
-        }
+        let item = FileMenuItem("Копировать путь") { copyPath(url) }
         item.image = NSImage(systemSymbolName: "link", accessibilityDescription: nil)
         return item
+    }
+
+    private func copyPath(_ url: URL) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if !pasteboard.setString(url.path, forType: .string) {
+            model.error = "Не удалось скопировать путь в буфер обмена."
+        }
     }
 
     private func contents(_ items: [Entry], columns: Int, height: CGFloat) -> some View {

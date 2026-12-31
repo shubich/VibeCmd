@@ -69,6 +69,27 @@ final class PaneTests: XCTestCase {
     }
 
     @MainActor
+    func testCopyPublishesNativeFileURLsAndDoesNotConsumeThemAfterPaste() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let files = [
+            URL(fileURLWithPath: "/a file.txt"),
+            URL(fileURLWithPath: "/a folder", isDirectory: true)
+        ]
+        var clipboard = FileClipboard()
+        try clipboard.write([files[0]], cut: true, to: board)
+        try clipboard.write(files, cut: false, to: board)
+
+        let native = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        XCTAssertEqual(native as? [URL], files)
+        let copy = try XCTUnwrap(clipboard.read(from: board))
+        XCTAssertEqual(copy.urls, files)
+        XCTAssertFalse(copy.cut)
+        try clipboard.finishMove(copy, remaining: [], on: board)
+        XCTAssertEqual(clipboard.read(from: board)?.urls, files)
+    }
+
+    @MainActor
     func testExternalClipboardWriteCancelsCutWithoutClearingTheNewContents() throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -216,6 +237,74 @@ final class PaneTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedNavigationPreservesLocationSelectionAndForwardHistory() async throws {
+        try await withTemporaryPane { pane, root in
+            let child = root.appendingPathComponent("child", isDirectory: true)
+            let sibling = root.appendingPathComponent("sibling", isDirectory: true)
+            for folder in [child, sibling] {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            }
+            pane.load(root)
+            try await waitForLoad(pane)
+            pane.load(child)
+            try await waitForLoad(pane)
+            pane.navigate(.previous)
+            try await waitForLoad(pane)
+
+            let missing = root.appendingPathComponent("missing", isDirectory: true)
+            pane.load(missing)
+            try await waitForLoad(pane)
+            XCTAssertNotNil(pane.error)
+            XCTAssertEqual(pane.location, root)
+            XCTAssertEqual(pane.selected.map(\.name), ["child"])
+            XCTAssertEqual(pane.visible.map(\.name), ["child", "sibling"])
+
+            pane.navigate(.next)
+            try await waitForLoad(pane)
+            XCTAssertNil(pane.error)
+            XCTAssertEqual(pane.location, child)
+            pane.navigate(.previous)
+            try await waitForLoad(pane)
+            pane.load(sibling)
+            try await waitForLoad(pane)
+            XCTAssertEqual(pane.location, sibling)
+            XCTAssertTrue(pane.forward.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testRefreshAppliesHiddenFilesAndSortingAndDropsRemovedSelection() async throws {
+        try await withTemporaryPane { pane, root in
+            let folder = root.appendingPathComponent("folder", isDirectory: true)
+            let small = root.appendingPathComponent("a.txt")
+            let large = root.appendingPathComponent("z.txt")
+            let hidden = root.appendingPathComponent(".hidden")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data([1]).write(to: small)
+            try Data([1, 2, 3]).write(to: large)
+            try Data([1, 2]).write(to: hidden)
+
+            pane.load(root)
+            try await waitForLoad(pane)
+            XCTAssertNil(pane.error)
+            XCTAssertEqual(pane.visible.map(\.name), ["folder", "a.txt", "z.txt"])
+            pane.sort(by: .size)
+            XCTAssertEqual(pane.visible.map(\.name), ["folder", "z.txt", "a.txt"])
+            pane.sort(by: .size)
+            XCTAssertEqual(pane.visible.map(\.name), ["folder", "a.txt", "z.txt"])
+
+            pane.selectAllVisible()
+            try FileManager.default.removeItem(at: small)
+            pane.hidden = true
+            pane.load()
+            try await waitForLoad(pane)
+            XCTAssertNil(pane.error)
+            XCTAssertEqual(pane.visible.map(\.name), ["folder", ".hidden", "z.txt"])
+            XCTAssertEqual(pane.selected.map(\.name), ["folder", "z.txt"])
+        }
+    }
+
+    @MainActor
     func testSelectionAndContextTarget() async throws {
         let key = UUID().uuidString
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(key, isDirectory: true)
@@ -254,5 +343,25 @@ final class PaneTests: XCTestCase {
         pane.replaceSelection([])
         pane.selectAllVisible()
         XCTAssertEqual(pane.selection, [ids[2]])
+    }
+
+    @MainActor
+    private func withTemporaryPane(_ test: (Pane, URL) async throws -> Void) async throws {
+        let key = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(key, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer {
+            UserDefaults.standard.removeObject(forKey: key)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try await test(Pane(key, grid: false), root)
+    }
+
+    @MainActor
+    private func waitForLoad(_ pane: Pane) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while pane.loading, clock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        _ = try XCTUnwrap(pane.loading ? nil : pane.location, "Pane did not finish loading")
     }
 }
