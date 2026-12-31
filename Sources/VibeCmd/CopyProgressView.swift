@@ -6,10 +6,12 @@ struct CopyProgressView: View {
     let destination: URL
     let progress: FileCopyProgress
     var fromDevice = false
+    var moving = false
     var paused = false
     var cancelling = false
     var togglePause: () -> Void = {}
     var cancel: () -> Void = {}
+    var background: (() -> Void)?
 
     private var pausesAfterObject: Bool { fromDevice || progress.fraction == nil }
 
@@ -22,7 +24,8 @@ struct CopyProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Копирование", systemImage: "doc.on.doc").font(.headline)
+            Label(moving ? "Перемещение" : "Копирование", systemImage: moving ? "arrow.right.square" : "doc.on.doc")
+                .font(.headline)
             Text("Куда: \(destination.path)")
                 .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 .help(destination.path)
@@ -57,6 +60,7 @@ struct CopyProgressView: View {
             HStack {
                 Text(pauseStatus).font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                if let background { Button("В фоне", action: background) }
                 Button(paused ? "Продолжить" : "Пауза", action: togglePause)
                     .disabled(cancelling || (!paused && pausesAfterObject && progress.index == names.count - 1))
                     .help(pausesAfterObject ? "Пауза после текущего объекта" : "Приостановить копирование")

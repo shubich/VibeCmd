@@ -162,13 +162,21 @@ public struct ArchiveSelection: Sendable {
 
     public func copy(to directory: URL, password: String?, control: CopyControl,
                      resolve: @escaping CopyConflict.Resolve, undo: FileUndoLog,
+                     itemDone: ((Int, Bool) -> Void)? = nil,
+                     itemFailed: ((Int, Error) -> Void)? = nil,
                      progress: (FileCopyProgress) -> Void) async throws {
         let staged = try materialize(in: directory, password: password, control: control)
         defer { withExtendedLifetime(staged) {} }
         var conflicts = CopyConflict(resolve: resolve)
         for (index, item) in staged.items.enumerated() {
             progress(.init(index: index, fraction: nil))
-            _ = try await conflicts.publish(item, to: directory, source: archive, control: control, undo: undo)
+            do {
+                let copied = try await conflicts.publish(item, to: directory, source: archive, control: control, undo: undo)
+                itemDone?(index, copied)
+            } catch {
+                guard let itemFailed, !(error is CancellationError) else { throw error }
+                itemFailed(index, error)
+            }
             progress(.init(index: index, fraction: 1))
         }
     }

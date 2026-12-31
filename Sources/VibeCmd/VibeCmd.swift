@@ -135,6 +135,7 @@ struct Commander: View {
     @State private var deviceSelection: Set<ObjectIdentifier> = []
     @State private var prompt: Command?
     @State private var pendingCopy: (urls: [URL], items: [DeviceFile], names: [String], directory: URL, archive: ArchiveSelection?)?
+    @State private var retryingArchive: UUID?
     @State private var input = ""
     @State private var preview: URL?
     @State private var previewSource: (pane: Pane, items: [URL])?
@@ -145,7 +146,10 @@ struct Commander: View {
     @State private var failure: String?
     @State private var failedRedo: Bool?
     @State private var busy = false
-    @State private var copyStatus: (names: [String], destination: URL, progress: FileCopyProgress, fromDevice: Bool)?
+    @State private var transfers = TransferQueue<TransferRequest>()
+    @State private var transferProgress = FileCopyProgress(index: 0, fraction: nil)
+    @State private var transferBackground = false
+    @State private var showTransfers = false
     @State private var copyControl: CopyControl?
     @State private var copyTask: Task<Void, Never>?
     @State private var copyPaused = false
@@ -159,6 +163,7 @@ struct Commander: View {
     private var active: Pane { rightActive ? right : left }
     private var other: Pane { rightActive ? left : right }
     private var deviceActive: Bool { deviceSide == rightActive }
+    private var transferring: Bool { transfers.active != nil }
     private var selectedDeviceFiles: [DeviceFile] {
         deviceCatalog.files.filter { deviceSelection.contains($0.id) }
     }
@@ -204,6 +209,11 @@ struct Commander: View {
                     .keyboardShortcut("k", modifiers: [.command, .shift]).disabled(!available(.archive))
                 Button(Command.batchRename.rawValue, systemImage: "character.cursor.ibeam") { perform(.batchRename) }
                     .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(!available(.batchRename))
+                Button("Очередь операций", systemImage: transferring ? "tray.full.fill" : "tray.full") {
+                    showTransfers.toggle()
+                }
+                .help("Очередь операций: \(transfers.waiting.count) ожидают")
+                .popover(isPresented: $showTransfers) { transferPanel }
                 Button("Перейти к папке", systemImage: "folder") { perform(.path) }
                     .keyboardShortcut("g", modifiers: [.command, .shift]).disabled(!available(.path))
                 Button("Подключиться к SMB", systemImage: "network") { perform(.server) }.keyboardShortcut("k")
@@ -219,19 +229,10 @@ struct Commander: View {
                 .help(singlePane ? "Показать две панели" : "Показать одну панель")
             }
         }
-        .disabled(busy)
+        .disabled(busy || (transferring && !transferBackground))
         .overlay {
-            if let status = copyStatus {
-                CopyProgressView(names: status.names, destination: status.destination, progress: status.progress,
-                                 fromDevice: status.fromDevice, paused: copyPaused, cancelling: copyCancelling,
-                                 togglePause: {
-                                     copyPaused.toggle()
-                                     copyControl?.setPaused(copyPaused)
-                                 }, cancel: {
-                                     copyCancelling = true
-                                     copyControl?.cancel()
-                                     copyTask?.cancel()
-                                 })
+            if let current = transfers.active, !transferBackground {
+                transferView(current.request, background: { transferBackground = true })
             }
             else if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) }
         }
@@ -263,18 +264,20 @@ struct Commander: View {
         .sheet(item: $prompt, onDismiss: {
             pendingCopy = nil
             pendingPreview = nil
+            retryingArchive = nil
             input = ""
             activate(rightActive)
+            runNextTransfer()
         }) { action in
             if action == .copy, let request = pendingCopy {
-                CopyDialog(names: request.names, directory: request.directory, fromArchive: request.archive != nil) { directory, password in
+                CopyDialog(names: request.names, directory: request.directory, fromArchive: request.archive != nil) { directory, password, background in
                     prompt = nil
-                    guard Set(request.items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
-                        failure = "Выбранные файлы больше недоступны."
-                        return
-                    }
-                    startCopy(request.urls, items: request.items, names: request.names, to: directory,
-                              archive: request.archive, password: password)
+                    if let retryingArchive { transfers.removeResult(retryingArchive) }
+                    let source: TransferRequest.Source
+                    if let archive = request.archive { source = .archive(archive, password: password) }
+                    else if request.items.isEmpty { source = .local(request.urls) }
+                    else { source = .device(request.items) }
+                    enqueue(source, to: directory, background: background || retryingArchive != nil)
                 }
             } else if action == .extract, let source = active.selectedArchive {
                 ExtractionDialog(source: source) { target, password in
@@ -488,9 +491,10 @@ struct Commander: View {
     private func refresh() { left.load(); right.load() }
 
     private func available(_ action: Command) -> Bool {
+        if transferring && ![.copy, .move, .preview, .path, .server].contains(action) { return false }
         if deviceActive {
             return action == .server ||
-                (action == .copy && deviceCatalog.copyDestination == nil && !selectedDeviceFiles.isEmpty)
+                (action == .copy && !selectedDeviceFiles.isEmpty)
         }
         if active.readOnly && ![.path, .server, .copy, .preview].contains(action) { return false }
         return switch action {
@@ -507,7 +511,7 @@ struct Commander: View {
     }
 
     private func perform(_ action: Command) {
-        guard !busy, available(action) else { NSSound.beep(); return }
+        guard !busy, (!transferring || transferBackground), available(action) else { NSSound.beep(); return }
         switch action {
         case .copy: copy(); return
         case .preview:
@@ -557,7 +561,7 @@ struct Commander: View {
     private func openArchivePreview(_ selection: ArchiveSelection, password: String?) {
         busy = true
         Task {
-            defer { busy = false }
+            defer { busy = false; runNextTransfer() }
             do {
                 let staged = try await Task.detached(priority: .userInitiated) {
                     try selection.materialize(in: FileManager.default.temporaryDirectory, password: password)
@@ -582,7 +586,8 @@ struct Commander: View {
     }
 
     private func handleClipboard(_ action: FilePointer.ClipboardAction, in pane: Pane) {
-        guard !busy, prompt == nil, !deviceActive, !pane.readOnly, !pane.loading else { NSSound.beep(); return }
+        guard !busy, (!transferring || transferBackground), prompt == nil, !deviceActive,
+              !pane.readOnly, !pane.loading else { NSSound.beep(); return }
         switch action {
         case .copy, .cut:
             let urls = pane.selected.map(\.id)
@@ -593,9 +598,10 @@ struct Commander: View {
             guard let contents = fileClipboard.read() else { NSSound.beep(); return }
             let directory = pane.location
             if contents.cut {
+                guard !transferring else { NSSound.beep(); return }
                 moveFromClipboard(contents, to: directory)
             } else {
-                startCopy(contents.urls, items: [], names: contents.urls.map(\.lastPathComponent), to: directory)
+                enqueue(.local(contents.urls), to: directory)
             }
         }
     }
@@ -618,68 +624,193 @@ struct Commander: View {
             catch { failure = [moveError, error.localizedDescription].compactMap { $0 }.joined(separator: "\n") }
             busy = false
             refresh()
+            runNextTransfer()
         }
     }
 
-    private func startCopy(_ urls: [URL], items: [DeviceFile], names: [String], to directory: URL,
-                           archive: ArchiveSelection? = nil, password: String? = nil) {
-        let fromDevice = !items.isEmpty
+    private func enqueue(_ source: TransferRequest.Source, to directory: URL, background: Bool = false) {
+        let job = TransferRequest(source: source, destination: directory, background: background || transferring)
+        guard !job.names.isEmpty else { return }
+        transfers.enqueue(job)
+        runNextTransfer()
+    }
+
+    private func runNextTransfer() {
+        guard !busy, prompt == nil, let job = transfers.startNext() else { return }
+        let request = job.request
+        let directory = request.destination
         let resolve: CopyConflict.Resolve = { target, canReplace in
-            await Self.copyConflictDecision(for: target, canReplace: canReplace)
+            await resolveTransferConflict(target, canReplace: canReplace)
         }
-        func report(_ progress: FileCopyProgress) {
-            copyStatus = (names, directory, progress, fromDevice)
-        }
+        func report(_ progress: FileCopyProgress) { transferProgress = progress }
         let control = CopyControl()
         let undo = FileUndoLog()
+        let ledger = TransferLedger()
         copyControl = control
-        busy = true
+        transferBackground = request.background
         report(FileCopyProgress(index: 0, fraction: nil))
         copyTask = Task {
-            defer {
-                recordUndo("копирование", undo)
-                copyStatus = nil
-                copyControl = nil
-                copyTask = nil
-                copyPaused = false
-                copyCancelling = false
-                busy = false
-                if !fromDevice { refresh() }
-            }
+            var errors: [String] = []
+            var cancelled = false
             do {
-                if fromDevice {
+                if case let .device(items) = request.source {
+                    guard Set(items.map(\.id)).isSubset(of: Set(deviceCatalog.files.map(\.id))) else {
+                        throw NSError(domain: "VibeCmd.Transfer", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: "Выбранные файлы больше недоступны по USB."])
+                    }
                     let result = try await deviceCatalog.copy(items, to: directory, control: control,
                                                               resolveConflict: resolve, undo: undo, progress: report)
                     deviceSelection.subtract(result.copied)
-                    if !result.failures.isEmpty {
-                        let shown = result.failures.prefix(5).joined(separator: "\n")
-                        let remaining = result.failures.count - min(5, result.failures.count)
-                        let more = remaining > 0 ? "\nЕщё не скопировано: \(remaining)." : ""
-                        let skipped = result.skipped > 0 ? "\nПропущено: \(result.skipped)." : ""
-                        let unprocessed = items.count - result.copied.count - result.skipped - result.failures.count
-                        let stopped = unprocessed > 0 ? "\nНе обработано после остановки: \(unprocessed)." : ""
-                        failure = "Скопировано: \(result.copied.count) из \(items.count).\n\n\(shown)\(more)\(skipped)\(stopped)"
+                    for index in result.processed {
+                        ledger.record(index, copied: result.copied.contains(items[index].id))
                     }
+                    errors = result.failures
                 } else {
                     let (updates, continuation) = AsyncStream<FileCopyProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+                    let source = request.source
                     let worker = Task.detached(priority: .userInitiated) {
                         defer { continuation.finish() }
-                        if let archive {
+                        func done(_ index: Int, _ published: Bool) { ledger.record(index, copied: published) }
+                        switch source {
+                        case let .archive(archive, password):
                             try await archive.copy(to: directory, password: password, control: control,
-                                                   resolve: resolve, undo: undo) { continuation.yield($0) }
-                        } else {
-                            try await CopyConflict.copy(urls, to: directory, control: control, resolve: resolve, undo: undo) {
+                                                   resolve: resolve, undo: undo, itemDone: done,
+                                                   itemFailed: { index, error in
+                                ledger.recordFailure(index, "\(archive.entries[index].name): \(error.localizedDescription)")
+                            }) { continuation.yield($0) }
+                        case let .local(urls):
+                            try await CopyConflict.copy(urls, to: directory, control: control, resolve: resolve, undo: undo,
+                                                        itemDone: done, itemFailed: { index, error in
+                                ledger.recordFailure(index, "\(urls[index].lastPathComponent): \(error.localizedDescription)")
+                            }) {
                                 continuation.yield($0)
                             }
+                        case let .move(urls):
+                            for (index, url) in urls.enumerated() {
+                                try await control.waitUntilRunning()
+                                continuation.yield(.init(index: index, fraction: nil))
+                                do {
+                                    try FileAction.move(directory).run([url], undo: undo)
+                                    done(index, true)
+                                } catch {
+                                    ledger.recordFailure(index, "\(url.lastPathComponent): \(error.localizedDescription)")
+                                }
+                                continuation.yield(.init(index: index, fraction: 1))
+                            }
+                        case .device:
+                            preconditionFailure("USB copies must use the main actor")
                         }
                     }
                     for await update in updates { report(update) }
                     try await worker.value
                 }
-            } catch is CancellationError {
+            } catch is CancellationError { cancelled = true
             } catch {
-                failure = error.localizedDescription
+                errors.append(error.localizedDescription)
             }
+            cancelled = cancelled || copyCancelling
+            errors += ledger.errors
+            let outcome = ledger.outcome
+            let done = outcome.values.filter { $0 }.count
+            let skipped = outcome.count - done
+            let remaining = request.remaining(excluding: Set(outcome.keys))
+            var details = "\(cancelled ? "Отменено. " : "")\(request.moving ? "Перемещено" : "Скопировано"): \(done) из \(request.names.count)."
+            if skipped > 0 { details += " Пропущено: \(skipped)." }
+            if let remaining { details += " Осталось: \(remaining.names.count)." }
+            if !errors.isEmpty {
+                details += "\n\n" + errors.prefix(5).joined(separator: "\n")
+                if errors.count > 5 { details += "\nЕщё ошибок: \(errors.count - 5)." }
+            }
+            recordUndo(request.moving ? "перемещение" : "копирование", undo)
+            if !transferBackground, !cancelled, remaining != nil { failure = details }
+            copyControl = nil
+            copyTask = nil
+            copyPaused = false
+            copyCancelling = false
+            transfers.finish(title: "\(request.title): \(request.summary)", destination: directory,
+                             message: details, retry: remaining)
+            if prompt == nil { refresh() }
+            runNextTransfer()
+        }
+    }
+
+    private func resolveTransferConflict(_ target: URL, canReplace: Bool) async -> CopyConflict.Decision {
+        while prompt != nil || busy || failure != nil || preview != nil {
+            if copyCancelling { return .skip }
+            do { try await Task.sleep(for: .milliseconds(100)) }
+            catch { return .skip }
+        }
+        guard !copyCancelling else { return .skip }
+        return Self.copyConflictDecision(for: target, canReplace: canReplace)
+    }
+
+    private func transferView(_ request: TransferRequest, background: (() -> Void)? = nil) -> some View {
+        CopyProgressView(names: request.names, destination: request.destination, progress: transferProgress,
+                         fromDevice: request.fromDevice, moving: request.moving,
+                         paused: copyPaused, cancelling: copyCancelling, togglePause: {
+            copyPaused.toggle()
+            copyControl?.setPaused(copyPaused)
+        }, cancel: {
+            copyCancelling = true
+            copyControl?.cancel()
+            copyTask?.cancel()
+        }, background: background)
+    }
+
+    private var transferPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Очередь операций").font(.headline)
+                Spacer()
+                Button("Очистить историю") { transfers.clearResults() }.disabled(transfers.results.isEmpty)
+            }
+            if let current = transfers.active { transferView(current.request) }
+            if transfers.active == nil && transfers.waiting.isEmpty && transfers.results.isEmpty {
+                Text("Нет операций").foregroundStyle(.secondary)
+            }
+            if !transfers.waiting.isEmpty || !transfers.results.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(transfers.waiting) { job in
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text("Ожидает: \(job.request.title) · \(job.request.summary)")
+                                    Text(job.request.destination.path).font(.caption).foregroundStyle(.secondary)
+                                }.lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Button("Убрать") { transfers.remove(job.id) }
+                            }
+                        }
+                        ForEach(transfers.results) { result in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(result.title).lineLimit(1)
+                                    Spacer()
+                                    if let retry = result.retry {
+                                        Button("Повторить оставшиеся") { retryTransfer(result.id, request: retry) }
+                                    }
+                                }
+                                Text(result.destination.path).font(.caption).lineLimit(1).truncationMode(.middle)
+                                Text(result.message).textSelection(.enabled)
+                            }
+                            .foregroundStyle(.secondary)
+                            Divider()
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 245)
+            }
+        }.padding(14).frame(width: 475)
+    }
+
+    private func retryTransfer(_ id: UUID, request: TransferRequest) {
+        if case .archive(let archive, _) = request.source {
+            showTransfers = false
+            retryingArchive = id
+            pendingCopy = ([], [], request.names, request.destination, archive)
+            prompt = .copy
+        } else {
+            transfers.retry(id)
+            runNextTransfer()
         }
     }
 
@@ -718,6 +849,12 @@ struct Commander: View {
             HStack {
                 Spacer()
                 Button("Отмена") { prompt = nil }.keyboardShortcut(.cancelAction)
+                if action == .move {
+                    Button("В очередь") {
+                        prompt = nil
+                        enqueue(.move(active.selected.map(\.id)), to: other.location, background: true)
+                    }
+                }
                 Button(action.rawValue, role: action == .trash ? .destructive : nil) {
                     prompt = nil
                     submit(action)
@@ -732,7 +869,9 @@ struct Commander: View {
         case .create: operation = .create(active.location, input)
         case .createText: operation = .createText(active.location, input)
         case .rename: operation = .rename(input)
-        case .move: operation = .move(other.location)
+        case .move:
+            enqueue(.move(active.selected.map(\.id)), to: other.location)
+            return
         case .trash: operation = .trash
         case .path:
             let path = (input as NSString).expandingTildeInPath
@@ -752,7 +891,6 @@ struct Commander: View {
         let undo = FileUndoLog()
         execute(onCompletion: {
             switch command {
-            case .move: recordUndo("перемещение", undo)
             case .trash:
                 recordUndo("удаление", undo)
                 if !undo.steps.isEmpty { Self.playTrashSound() }
@@ -764,7 +902,7 @@ struct Commander: View {
     }
 
     private func historyCommand(redo: Bool) -> FileUndoCommand? {
-        guard !busy, prompt == nil, failure == nil, preview == nil,
+        guard !busy, !transferring, prompt == nil, failure == nil, preview == nil,
               let batch = (redo ? redoHistory : undoHistory).last else { return nil }
         return FileUndoCommand(title: "\(redo ? "Повторить" : "Отменить") \(batch.operation)") {
             reverseFiles(redo: redo)
@@ -779,7 +917,7 @@ struct Commander: View {
     }
 
     private func reverseFiles(redo: Bool) {
-        guard !busy, let batch = (redo ? redoHistory : undoHistory).last else { return }
+        guard !busy, !transferring, let batch = (redo ? redoHistory : undoHistory).last else { return }
         busy = true
         Task {
             let (remaining, inverse, error) = await Task.detached(priority: .userInitiated) { () -> (Int, [FileUndoStep], String?) in
@@ -807,6 +945,7 @@ struct Commander: View {
             }
             busy = false
             refresh()
+            runNextTransfer()
         }
     }
 
@@ -834,6 +973,7 @@ struct Commander: View {
             onCompletion?()
             busy = false
             refresh()
+            runNextTransfer()
         }
     }
 }

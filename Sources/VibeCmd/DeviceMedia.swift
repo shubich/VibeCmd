@@ -25,8 +25,8 @@ struct DeviceFile: Identifiable {
 
 struct DeviceCopyResult {
     var copied: Set<ObjectIdentifier> = []
-    var skipped = 0
     var failures: [String] = []
+    var processed: Set<Int> = []
 }
 
 struct DeviceRequestTimeout: LocalizedError {
@@ -306,9 +306,8 @@ final class DeviceCatalog: NSObject {
                 try Task.checkCancellation()
                 if try await conflicts.publish(file, to: directory, control: control, undo: undo) {
                     result.copied.insert(item.id)
-                } else {
-                    result.skipped += 1
                 }
+                result.processed.insert(index)
                 progress?(FileCopyProgress(index: index, fraction: 1))
             } catch where error is CancellationError || Task.isCancelled {
                 camera.cancelDownload()

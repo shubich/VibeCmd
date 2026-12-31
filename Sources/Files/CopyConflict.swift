@@ -17,6 +17,8 @@ public struct CopyConflict {
 
     public static func copy(_ sources: [URL], to directory: URL, control: CopyControl,
                             resolve: @escaping Resolve, undo: FileUndoLog? = nil,
+                            itemDone: ((Int, Bool) -> Void)? = nil,
+                            itemFailed: ((Int, Error) -> Void)? = nil,
                             progress: @escaping (FileCopyProgress) -> Void) async throws {
         let manager = FileManager.default
         var conflicts = CopyConflict(resolve: resolve)
@@ -28,13 +30,26 @@ public struct CopyConflict {
             catch { Logger(subsystem: "local.vibecmd.app", category: "Files").error("Copy cleanup: \(error.localizedDescription)") }
         }
         for (index, source) in sources.enumerated() {
-            try FileAction.copy(staging).run([source], copyControl: control) { update in
-                if update.fraction != 1 {
-                    progress(FileCopyProgress(index: index, fraction: update.fraction))
+            do {
+                try await control.waitUntilRunning()
+                let folder = staging.appendingPathComponent(String(index), isDirectory: true)
+                try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+                defer {
+                    do { try manager.removeItem(at: folder) }
+                    catch { Logger(subsystem: "local.vibecmd.app", category: "Files").error("Copy item cleanup: \(error.localizedDescription)") }
                 }
+                try FileAction.copy(folder).run([source], copyControl: control) { update in
+                    if update.fraction != 1 {
+                        progress(FileCopyProgress(index: index, fraction: update.fraction))
+                    }
+                }
+                let copied = try await conflicts.publish(folder.appendingPathComponent(source.lastPathComponent), to: directory,
+                                                         source: source, control: control, undo: undo)
+                itemDone?(index, copied)
+            } catch {
+                guard let itemFailed, !(error is CancellationError) else { throw error }
+                itemFailed(index, error)
             }
-            _ = try await conflicts.publish(staging.appendingPathComponent(source.lastPathComponent), to: directory,
-                                            source: source, control: control, undo: undo)
             progress(FileCopyProgress(index: index, fraction: 1))
         }
     }

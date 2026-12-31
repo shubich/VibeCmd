@@ -4,13 +4,13 @@ struct CopyDialog: View {
     let names: [String]
     let directory: URL
     let fromArchive: Bool
-    let copy: (URL, String?) -> Void
+    let copy: (URL, String?, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var path: String
     @State private var error: String?
     @State private var password = ""
 
-    init(names: [String], directory: URL, fromArchive: Bool, copy: @escaping (URL, String?) -> Void) {
+    init(names: [String], directory: URL, fromArchive: Bool, copy: @escaping (URL, String?, Bool) -> Void) {
         self.names = names
         self.directory = directory
         self.copy = copy
@@ -34,7 +34,8 @@ struct CopyDialog: View {
             HStack {
                 Spacer()
                 Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("ОК", action: confirm).keyboardShortcut(.defaultAction)
+                Button("В очередь") { confirm(background: true) }.disabled(destination == nil)
+                Button("ОК") { confirm(background: false) }.keyboardShortcut(.defaultAction)
                     .disabled(destination == nil)
             }
         }
@@ -53,12 +54,12 @@ struct CopyDialog: View {
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
     }
 
-    private func confirm() {
+    private func confirm(background: Bool) {
         guard let destination, isFolder(destination) else {
             error = "Укажите существующую папку назначения."
             return
         }
-        copy(destination, password.isEmpty ? nil : password)
+        copy(destination, password.isEmpty ? nil : password, background)
     }
 
     private func browse() {
