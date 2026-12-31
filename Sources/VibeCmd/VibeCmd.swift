@@ -104,6 +104,7 @@ enum Command: String, CaseIterable, Identifiable {
     case createText = "Новый текстовый документ"
     case batchRename = "Пакетное переименование…"
     case archivePreview = "Просмотр файла из архива"
+    case folderSearch = "Поиск по подпапкам…"
     var id: Self { self }
     var icon: String {
         switch self {
@@ -119,6 +120,7 @@ enum Command: String, CaseIterable, Identifiable {
         case .path: "folder"
         case .archive: "archivebox"
         case .extract: "shippingbox"
+        case .folderSearch: "magnifyingglass"
         }
     }
 }
@@ -136,6 +138,7 @@ struct Commander: View {
     @State private var prompt: Command?
     @State private var pendingCopy: (urls: [URL], items: [DeviceFile], names: [String], directory: URL, archive: ArchiveSelection?)?
     @State private var retryingArchive: UUID?
+    @State private var searchCopy: (urls: [URL], directory: URL)?
     @State private var input = ""
     @State private var preview: URL?
     @State private var previewSource: (pane: Pane, items: [URL])?
@@ -209,6 +212,8 @@ struct Commander: View {
                     .keyboardShortcut("k", modifiers: [.command, .shift]).disabled(!available(.archive))
                 Button(Command.batchRename.rawValue, systemImage: "character.cursor.ibeam") { perform(.batchRename) }
                     .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(!available(.batchRename))
+                Button(Command.folderSearch.rawValue, systemImage: Command.folderSearch.icon) { perform(.folderSearch) }
+                    .keyboardShortcut("f").disabled(!available(.folderSearch))
                 Button("Очередь операций", systemImage: transferring ? "tray.full.fill" : "tray.full") {
                     showTransfers.toggle()
                 }
@@ -267,7 +272,15 @@ struct Commander: View {
             retryingArchive = nil
             input = ""
             activate(rightActive)
-            runNextTransfer()
+            if let request = searchCopy {
+                searchCopy = nil
+                Task { @MainActor in
+                    pendingCopy = (request.urls, [], request.urls.map(\.lastPathComponent), request.directory, nil)
+                    prompt = .copy
+                }
+            } else {
+                runNextTransfer()
+            }
         }) { action in
             if action == .copy, let request = pendingCopy {
                 CopyDialog(names: request.names, directory: request.directory, fromArchive: request.archive != nil) { directory, password, background in
@@ -312,6 +325,16 @@ struct Commander: View {
                         }.keyboardShortcut(.defaultAction).disabled(input.isEmpty)
                     }
                 }.padding(24).frame(width: 380)
+            } else if action == .folderSearch {
+                let pane = active
+                FolderSearchDialog(root: pane.location, hidden: pane.hidden, reveal: { entry in
+                    prompt = nil
+                    pane.load(entry.id.deletingLastPathComponent(), revealing: entry.id)
+                }, copy: { entries in
+                    let otherIsFolder = !singlePane && deviceSide == nil && !other.readOnly
+                    searchCopy = (entries.map(\.id), otherIsFolder ? other.location : pane.location)
+                    prompt = nil
+                })
             } else {
                 dialog(action)
             }
@@ -491,7 +514,7 @@ struct Commander: View {
     private func refresh() { left.load(); right.load() }
 
     private func available(_ action: Command) -> Bool {
-        if transferring && ![.copy, .move, .preview, .path, .server].contains(action) { return false }
+        if transferring && ![.copy, .move, .preview, .path, .server, .folderSearch].contains(action) { return false }
         if deviceActive {
             return action == .server ||
                 (action == .copy && !selectedDeviceFiles.isEmpty)
@@ -729,7 +752,9 @@ struct Commander: View {
             copyCancelling = false
             transfers.finish(title: "\(request.title): \(request.summary)", destination: directory,
                              message: details, retry: remaining)
-            if prompt == nil { refresh() }
+            if prompt == nil {
+                for pane in [left, right] where !pane.loading { pane.load() }
+            }
             runNextTransfer()
         }
     }
@@ -885,7 +910,7 @@ struct Commander: View {
                 return
             }
             return
-        case .copy, .preview, .edit, .archive, .extract, .batchRename, .archivePreview: return
+        case .copy, .preview, .edit, .archive, .extract, .batchRename, .archivePreview, .folderSearch: return
         }
         let urls = active.selected.map(\.id)
         let undo = FileUndoLog()

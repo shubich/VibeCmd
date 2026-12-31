@@ -146,7 +146,7 @@ final class Pane {
         }
     }
 
-    func load(_ destination: URL? = nil, direction: Direction = .normal, archive: URL? = nil) {
+    func load(_ destination: URL? = nil, direction: Direction = .normal, archive: URL? = nil, revealing item: URL? = nil) {
         let url = destination ?? location
         let current = archiveIndex?.root
         let inside = current.map { url.path == $0.path || url.path.hasPrefix($0.path + "/") } ?? false
@@ -193,9 +193,12 @@ final class Pane {
                 byURL = index
                 entries = field == order && directionAscending == ascending
                     ? result : Self.sorted(result, by: order, ascending: ascending)
+                if item != nil { search = "" }
                 filter()
                 selection.formIntersection(index.keys)
-                if let folderToSelect { select(folderToSelect) }
+                if let item = item ?? folderToSelect, let entry = result.first(where: { $0.name == item.lastPathComponent }) {
+                    select(entry.id)
+                }
             } catch {
                 guard token == request else { return }
                 if url == location {

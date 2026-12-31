@@ -6,6 +6,30 @@ import Files
 
 final class PaneTests: XCTestCase {
     @MainActor
+    func testRevealingSearchResultClearsExistingFolderFilterAndSelectsItem() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let key = UUID().uuidString
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer {
+            UserDefaults.standard.removeObject(forKey: key)
+            try? manager.removeItem(at: directory)
+        }
+        let found = directory.appendingPathComponent("result.txt")
+        try Data().write(to: found)
+        let pane = Pane(key, grid: false)
+        pane.load(directory)
+        while pane.loading { try await Task.sleep(for: .milliseconds(5)) }
+        pane.search = "not a match"
+        XCTAssertTrue(pane.visible.isEmpty)
+
+        pane.load(directory, revealing: found)
+        while pane.loading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(pane.selected.map(\.name), ["result.txt"])
+        XCTAssertEqual(pane.search, "")
+    }
+
+    @MainActor
     func testPaneActivationUsesDraggedSplitAndIgnoresCommandBars() {
         let panes = CGRect(x: 0, y: 0, width: 1207, height: 600)
         func side(_ x: CGFloat, _ y: CGFloat) -> Bool? {
