@@ -61,6 +61,7 @@ private enum ArchiveReader {
 public struct ArchiveIndex: Sendable {
     public let root: URL
     private var children: [String: [String: Entry]] = [:]
+    private var encrypted: Set<URL> = []
 
     public init(_ url: URL) throws {
         root = url
@@ -81,6 +82,7 @@ public struct ArchiveIndex: Sendable {
                     children[parent.path, default: [:]][key] = Entry(id: child, folder: folder, size: size, modified: date)
                 }
                 if folder && children[child.path] == nil { children[child.path] = [:] }
+                if leaf && !folder && archive_entry_is_encrypted(header) == 1 { encrypted.insert(child) }
                 parent = child
             }
             return archive_read_data_skip(reader)
@@ -91,6 +93,8 @@ public struct ArchiveIndex: Sendable {
         guard let contents = children[directory.path] else { throw CocoaError(.fileReadNoSuchFile) }
         return contents.values.filter { hidden || !$0.name.hasPrefix(".") }
     }
+
+    public func needsPassword(for entry: Entry) -> Bool { encrypted.contains(entry.id) }
 }
 
 private func publishArchiveOutput(at target: URL, build: (URL) throws -> Void) throws {

@@ -36,6 +36,7 @@ final class Pane {
     private var archiveIndex: ArchiveIndex?
     var readOnly: Bool { archiveIndex != nil }
     var archiveRoot: URL? { archiveIndex?.root }
+    func archiveNeedsPassword(for entry: Entry) -> Bool { archiveIndex?.needsPassword(for: entry) == true }
     private var pendingRead: Task<([Entry], [URL: Entry], ArchiveIndex?), Error>?
     private var request = UUID()
     private let key: String

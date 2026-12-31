@@ -103,11 +103,12 @@ enum Command: String, CaseIterable, Identifiable {
     case extract = "Распаковать…"
     case createText = "Новый текстовый документ"
     case batchRename = "Пакетное переименование…"
+    case archivePreview = "Просмотр файла из архива"
     var id: Self { self }
     var icon: String {
         switch self {
         case .rename, .batchRename: "pencil"
-        case .preview: "eye"
+        case .preview, .archivePreview: "eye"
         case .edit: "square.and.pencil"
         case .copy: "doc.on.doc"
         case .move: "arrow.right.square"
@@ -137,6 +138,8 @@ struct Commander: View {
     @State private var input = ""
     @State private var preview: URL?
     @State private var previewSource: (pane: Pane, items: [URL])?
+    @State private var archivePreview: ArchiveSelection.Materialized?
+    @State private var pendingPreview: ArchiveSelection?
     @State private var previewKeyMonitor: Any?
     @Environment(\.openWindow) private var openWindow
     @State private var failure: String?
@@ -233,7 +236,7 @@ struct Commander: View {
             else if busy { ProgressView("Выполняется операция…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) }
         }
         .onExitCommand { if deviceActive { deviceSelection.removeAll() } }
-        .quickLookPreview($preview, in: previewSource?.items ?? [])
+        .quickLookPreview($preview, in: previewSource?.items ?? preview.map { [$0] } ?? [])
         .onChange(of: preview) { _, id in
             if let id {
                 previewSource?.pane.select(id)
@@ -253,11 +256,14 @@ struct Commander: View {
                 }
             } else {
                 previewSource = nil
+                archivePreview = nil
                 stopMonitoringPreviewKeys()
             }
         }
         .sheet(item: $prompt, onDismiss: {
             pendingCopy = nil
+            pendingPreview = nil
+            input = ""
             activate(rightActive)
         }) { action in
             if action == .copy, let request = pendingCopy {
@@ -288,6 +294,21 @@ struct Commander: View {
                         try BatchRename.run(changes, undo: undo)
                     }
                 }
+            } else if action == .archivePreview, let selection = pendingPreview {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Пароль архива").font(.title2.bold())
+                    SecureField("Пароль", text: $input)
+                    HStack {
+                        Spacer()
+                        Button("Отмена") { prompt = nil }.keyboardShortcut(.cancelAction)
+                        Button("Открыть") {
+                            let password = input
+                            input = ""
+                            prompt = nil
+                            openArchivePreview(selection, password: password)
+                        }.keyboardShortcut(.defaultAction).disabled(input.isEmpty)
+                    }
+                }.padding(24).frame(width: 380)
             } else {
                 dialog(action)
             }
@@ -419,7 +440,7 @@ struct Commander: View {
                 swap: singlePane ? nil : { activate(!rightSide) },
                 open: { entry in
                     if entry.folder { model.load(entry.id) }
-                    else if model.readOnly { model.error = "В архиве доступен только просмотр списка файлов." }
+                    else if model.readOnly { previewArchiveEntry(entry, in: model) }
                     else if ArchiveFormat(rawValue: entry.id.pathExtension.lowercased()) != nil {
                         model.load(entry.id, archive: entry.id)
                     }
@@ -471,11 +492,11 @@ struct Commander: View {
             return action == .server ||
                 (action == .copy && deviceCatalog.copyDestination == nil && !selectedDeviceFiles.isEmpty)
         }
-        if active.readOnly && ![.path, .server, .copy].contains(action) { return false }
+        if active.readOnly && ![.path, .server, .copy, .preview].contains(action) { return false }
         return switch action {
         case .rename: !active.selected.isEmpty
         case .batchRename: active.selected.count > 1
-        case .preview: active.selection.count == 1
+        case .preview: active.selection.count == 1 && (!active.readOnly || active.selected.first?.folder == false)
         case .edit: active.selection.count == 1 && active.selected.first?.folder == false
         case .copy: !active.selected.isEmpty
         case .move: !singlePane && deviceSide == nil && !other.readOnly && !active.selection.isEmpty && active.location != other.location
@@ -490,7 +511,9 @@ struct Commander: View {
         switch action {
         case .copy: copy(); return
         case .preview:
-            if let url = active.selectedArchive {
+            if active.readOnly, let item = active.selected.first {
+                previewArchiveEntry(item, in: active)
+            } else if let url = active.selectedArchive {
                 active.load(url, archive: url)
             } else if let item = active.selected.first {
                 let visible = active.visible.map(\.id)
@@ -517,6 +540,32 @@ struct Commander: View {
         default: input = ""
         }
         prompt = action
+    }
+
+    private func previewArchiveEntry(_ entry: Entry, in pane: Pane) {
+        guard !busy, let archive = pane.archiveRoot, !entry.folder else { return }
+        let selection = ArchiveSelection(archive: archive, entries: [entry])
+        if pane.archiveNeedsPassword(for: entry) {
+            pendingPreview = selection
+            input = ""
+            prompt = .archivePreview
+        } else {
+            openArchivePreview(selection, password: nil)
+        }
+    }
+
+    private func openArchivePreview(_ selection: ArchiveSelection, password: String?) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let staged = try await Task.detached(priority: .userInitiated) {
+                    try selection.materialize(in: FileManager.default.temporaryDirectory, password: password)
+                }.value
+                archivePreview = staged
+                preview = staged.items.first
+            } catch { failure = error.localizedDescription }
+        }
     }
 
     private func copy() {
@@ -697,7 +746,7 @@ struct Commander: View {
                 return
             }
             return
-        case .copy, .preview, .edit, .archive, .extract, .batchRename: return
+        case .copy, .preview, .edit, .archive, .extract, .batchRename, .archivePreview: return
         }
         let urls = active.selected.map(\.id)
         let undo = FileUndoLog()

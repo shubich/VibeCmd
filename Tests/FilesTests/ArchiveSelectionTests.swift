@@ -24,6 +24,17 @@ final class ArchiveSelectionTests: XCTestCase {
         let index = try ArchiveIndex(archive)
         let entries = try index.entries(at: archive.appendingPathComponent("source"), hidden: true)
             .filter { $0.name != "ignore.txt" }
+        let file = try XCTUnwrap(entries.first { $0.name == "keep.txt" })
+        XCTAssertTrue(index.needsPassword(for: file))
+        let preview = ArchiveSelection(archive: archive, entries: [file])
+        let previewURL: URL
+        do {
+            let temporary = try preview.materialize(in: destination, password: "test")
+            previewURL = try XCTUnwrap(temporary.items.first)
+            XCTAssertEqual(try Data(contentsOf: previewURL), data)
+            withExtendedLifetime(temporary) {}
+        }
+        XCTAssertFalse(fm.fileExists(atPath: previewURL.path))
         let selection = ArchiveSelection(archive: archive, entries: entries)
         XCTAssertThrowsError(try selection.materialize(in: destination, password: "wrong"))
         let undo = FileUndoLog()
