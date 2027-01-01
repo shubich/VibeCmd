@@ -13,7 +13,7 @@ struct CopyProgressView: View {
     var cancel: () -> Void = {}
     var background: (() -> Void)?
 
-    private var pausesAfterObject: Bool { fromDevice || progress.fraction == nil }
+    private var pausesAfterObject: Bool { fromDevice || (!progress.isFolder && progress.fraction == nil) }
 
     private var pauseStatus: String {
         if cancelling { return "Отмена…" }
@@ -29,27 +29,33 @@ struct CopyProgressView: View {
             Text("Куда: \(destination.path)")
                 .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 .help(destination.path)
-            if names.count > 1 {
-                let overall = (Double(progress.index) + (progress.fraction ?? 0)) / Double(names.count)
+            if names.count > 1 || progress.isFolder {
+                let overall = names.count == 1 ? progress.fraction
+                    : (Double(progress.index) + (progress.fraction ?? 0)) / Double(names.count)
                 ProgressView(value: overall) {
                     Text("Общий прогресс")
                 } currentValueLabel: {
                     HStack {
-                        Text("Объект \(progress.index + 1) из \(names.count)")
+                        if names.count > 1 {
+                            Text("Объект \(progress.index + 1) из \(names.count)")
+                        } else {
+                            Text(names[progress.index]).lineLimit(1).truncationMode(.middle)
+                        }
                         Spacer()
-                        percent(overall)
+                        if let overall { percent(overall) }
                     }.monospacedDigit()
                 }
             }
-            let name = names[progress.index]
+            let name = progress.item?.path ?? names[progress.index]
+            let fraction = progress.isFolder ? progress.item?.fraction : progress.fraction
             VStack(alignment: .leading, spacing: 4) {
                 Text("Текущий объект: \(name)")
                     .lineLimit(1).truncationMode(.middle).help(name)
-                ProgressView(value: progress.fraction)
+                ProgressView(value: fraction)
                     .frame(height: 12)
                     .accessibilityLabel("Текущий объект: \(name)")
                 Group {
-                    if let fraction = progress.fraction {
+                    if let fraction {
                         percent(fraction).monospacedDigit()
                     } else {
                         Text("Ожидание данных…")

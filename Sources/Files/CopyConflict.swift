@@ -30,6 +30,7 @@ public struct CopyConflict {
             catch { Logger(subsystem: "local.vibecmd.app", category: "Files").error("Copy cleanup: \(error.localizedDescription)") }
         }
         for (index, source) in sources.enumerated() {
+            var isFolder = false
             do {
                 try await control.waitUntilRunning()
                 let folder = staging.appendingPathComponent(String(index), isDirectory: true)
@@ -39,8 +40,10 @@ public struct CopyConflict {
                     catch { Logger(subsystem: "local.vibecmd.app", category: "Files").error("Copy item cleanup: \(error.localizedDescription)") }
                 }
                 try FileAction.copy(folder).run([source], copyControl: control) { update in
+                    isFolder = update.isFolder
                     if update.fraction != 1 {
-                        progress(FileCopyProgress(index: index, fraction: update.fraction))
+                        progress(FileCopyProgress(index: index, fraction: update.fraction,
+                                                  isFolder: isFolder, item: update.item))
                     }
                 }
                 let copied = try await conflicts.publish(folder.appendingPathComponent(source.lastPathComponent), to: directory,
@@ -50,7 +53,7 @@ public struct CopyConflict {
                 guard let itemFailed, !(error is CancellationError) else { throw error }
                 itemFailed(index, error)
             }
-            progress(FileCopyProgress(index: index, fraction: 1))
+            progress(FileCopyProgress(index: index, fraction: 1, isFolder: isFolder))
         }
     }
 

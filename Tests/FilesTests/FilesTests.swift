@@ -350,6 +350,48 @@ final class FilesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("first")), Data([1, 2, 3]))
     }
 
+    func testFolderReportsOverallAndNestedFileProgressAndCanBeCancelledBeforePublishing() async throws {
+        let fm = FileManager.default
+        let source = root.appendingPathComponent("videos", isDirectory: true)
+        let nested = source.appendingPathComponent("season", isDirectory: true)
+        let destination = root.appendingPathComponent("copies", isDirectory: true)
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+        let data = Data(repeating: 7, count: 1024 * 1024)
+        try data.write(to: source.appendingPathComponent("first.mov"))
+        try data.write(to: nested.appendingPathComponent("second.mov"))
+        let copy = FileAction.copy(destination)
+
+        let control = CopyControl()
+        var cancelledDuringCopy = false
+        XCTAssertThrowsError(try copy.run([source], copyControl: control) { update in
+            if let fraction = update.fraction, fraction > 0, fraction < 1 {
+                cancelledDuringCopy = true
+                control.cancel()
+            }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertTrue(cancelledDuringCopy)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: destination.path), [])
+
+        var updates: [FileCopyProgress] = []
+        try await CopyConflict.copy([source], to: destination, control: CopyControl(), resolve: { _, _ in
+            XCTFail("Unexpected conflict")
+            return .skip
+        }) { update in
+            updates.append(update)
+        }
+        let fractions = updates.compactMap(\.fraction)
+        XCTAssertFalse(updates.isEmpty)
+        XCTAssertTrue(updates.allSatisfy(\.isFolder))
+        XCTAssertEqual(fractions.first, 0)
+        XCTAssertEqual(fractions.last, 1)
+        XCTAssertEqual(fractions, fractions.sorted())
+        let completedFiles = updates.filter { $0.item?.fraction == 1 }
+        XCTAssertEqual(Set(completedFiles.compactMap { $0.item?.path }), ["first.mov", "season/second.mov"])
+        XCTAssertEqual(completedFiles.compactMap(\.fraction), [0.5, 0.99])
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("videos/season/second.mov")), data)
+    }
+
     func testPauseAndResumeBetweenFiles() async throws {
         let destination = root.appendingPathComponent("copies")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
