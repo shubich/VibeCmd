@@ -152,14 +152,18 @@ final class PaneTests: XCTestCase {
         let cut = try XCTUnwrap(clipboard.read(from: board))
         XCTAssertEqual(cut.urls, [first, second])
         XCTAssertTrue(cut.cut)
+        clipboard.discardStaleCut(on: board)
+        XCTAssertEqual(clipboard.cutPaths, [first.path, second.path])
 
         try clipboard.finishMove(cut, remaining: [second], on: board)
         let remainder = try XCTUnwrap(clipboard.read(from: board))
         XCTAssertEqual(remainder.urls, [second])
         XCTAssertTrue(remainder.cut)
+        XCTAssertEqual(clipboard.cutPaths, [second.path])
 
         try clipboard.finishMove(remainder, remaining: [], on: board)
         XCTAssertNil(clipboard.read(from: board))
+        XCTAssertTrue(clipboard.cutPaths.isEmpty)
     }
 
     @MainActor
@@ -179,6 +183,7 @@ final class PaneTests: XCTestCase {
         let copy = try XCTUnwrap(clipboard.read(from: board))
         XCTAssertEqual(copy.urls, files)
         XCTAssertFalse(copy.cut)
+        XCTAssertTrue(clipboard.cutPaths.isEmpty)
         try clipboard.finishMove(copy, remaining: [], on: board)
         XCTAssertEqual(clipboard.read(from: board)?.urls, files)
     }
@@ -195,6 +200,8 @@ final class PaneTests: XCTestCase {
         board.clearContents()
         XCTAssertTrue(board.writeObjects([file as NSURL]))
         try clipboard.finishMove(old, remaining: [], on: board)
+        clipboard.discardStaleCut(on: board)
+        XCTAssertTrue(clipboard.cutPaths.isEmpty)
         let replacement = try XCTUnwrap(clipboard.read(from: board))
         XCTAssertEqual(replacement.urls, [file])
         XCTAssertFalse(replacement.cut)

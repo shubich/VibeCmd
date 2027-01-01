@@ -350,6 +350,15 @@ struct Commander: View {
             if deviceSide != nil { deviceCatalog.hide() }
             stopMonitoringPreviewKeys()
         }
+        .task(id: fileClipboard.cutChangeCount) { @MainActor in
+            guard let count = fileClipboard.cutChangeCount else { return }
+            while NSPasteboard.general.changeCount == count {
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            fileClipboard.discardStaleCut()
+        }
         .onChange(of: deviceCatalog.copyDestination) { previous, current in
             guard let previous, current == nil else { return }
             for pane in [left, right] where !pane.readOnly && pane.location.standardizedFileURL.path == previous.standardizedFileURL.path {
@@ -357,6 +366,7 @@ struct Commander: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            fileClipboard.discardStaleCut()
             if !busy && prompt == nil {
                 left.refreshIfIdle()
                 right.refreshIfIdle()
@@ -469,6 +479,7 @@ struct Commander: View {
             : nil
         return Browser(model: model, favorites: favorites, active: rightActive == rightSide, focus: $focus, side: rightSide,
                 previewedItem: previewSource?.pane === model ? preview : nil,
+                cutPaths: fileClipboard.cutPaths,
                 activate: { activate(rightSide) },
                 swap: singlePane ? nil : { activate(!rightSide) },
                 open: { entry in

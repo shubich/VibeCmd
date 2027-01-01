@@ -10,6 +10,7 @@ struct Browser: View {
     var focus: FocusState<Bool?>.Binding
     let side: Bool
     let previewedItem: URL?
+    let cutPaths: Set<String>
     let activate: () -> Void
     let swap: (() -> Void)?
     let open: (Entry) -> Void
@@ -439,17 +440,22 @@ struct Browser: View {
 
     private func cell(_ entry: Entry) -> some View {
         let selected = model.selection.contains(entry.id)
+        let cut = !model.readOnly && !cutPaths.isEmpty && cutPaths.contains(entry.id.standardizedFileURL.path)
+        let itemOpacity = cut ? 0.55 : 1.0
         let layout = model.grid ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: Columns.spacing))
         let title = !model.grid && appearance.showFileFormat ? entry.nameWithoutExtension : entry.name
         return layout {
             Thumbnail(entry: entry, size: iconSize, preview: model.grid && appearance.showPreviews,
                       archived: model.readOnly)
                 .id(model.grid && appearance.showPreviews ? iconSize : 0)
+                .opacity(itemOpacity)
             Text(title).lineLimit(model.grid ? 2 : 1).truncationMode(.middle)
                 .help(entry.name)
                 .font(model.grid ? .body : .system(size: appearance.listFont))
                 .multilineTextAlignment(model.grid ? .center : .leading)
                 .frame(maxWidth: .infinity, alignment: model.grid ? .center : .leading)
+                .opacity(itemOpacity)
+                .accessibilityValue(cut ? "Вырезано" : "")
             if !model.grid {
                 Group {
                     if appearance.showFileFormat {
