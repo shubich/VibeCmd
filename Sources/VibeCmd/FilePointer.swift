@@ -121,6 +121,11 @@ struct FilePointer: NSViewRepresentable {
                 else { return event }
 
                 let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                if event.keyCode == kVK_Escape, modifiers.isEmpty, window.attachedSheet == nil,
+                   !pointer.model.selection.isEmpty {
+                    pointer.model.replaceSelection([])
+                    return nil
+                }
                 if modifiers == .command, window.attachedSheet == nil, let action = ClipboardAction(event) {
                     if !event.isARepeat { pointer.clipboard(action) }
                     return nil
