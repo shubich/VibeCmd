@@ -70,9 +70,22 @@ struct FilePointer: NSViewRepresentable {
         }
     }
 
-    final class Surface: NSView {
-        var pointer: FilePointer?
+    final class Surface: NSView, NSViewToolTipOwner {
+        var pointer: FilePointer? {
+            didSet {
+                guard oldValue?.layout.frames != pointer?.layout.frames else { return }
+                // This overlay receives hover events before the SwiftUI cells do.
+                removeAllToolTips()
+                tooltipItems.removeAll(keepingCapacity: true)
+                if let frames = pointer?.layout.frames {
+                    for (id, frame) in frames where !frame.isEmpty {
+                        tooltipItems[addToolTip(frame, owner: self, userData: nil)] = id
+                    }
+                }
+            }
+        }
         var enabled = true
+        private var tooltipItems: [NSView.ToolTipTag: URL] = [:]
         private var origin: CGPoint?
         private var baseline = Set<URL>()
         private var keyMonitor: Any?
@@ -87,6 +100,12 @@ struct FilePointer: NSViewRepresentable {
 
         override var isFlipped: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+                  userData data: UnsafeMutableRawPointer?) -> String {
+            guard enabled, let id = tooltipItems[tag] else { return "" }
+            return pointer?.model.entry(for: id)?.name ?? id.lastPathComponent
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

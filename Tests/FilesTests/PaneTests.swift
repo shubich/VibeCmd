@@ -211,6 +211,13 @@ final class PaneTests: XCTestCase {
         XCTAssertNil(clipboard.read(from: board))
     }
 
+    func testThumbnailShortcutsUseTwoStepsAndStopAtSliderLimits() {
+        XCTAssertEqual(FileAppearance.resizedThumbnail(76, larger: true), 92)
+        XCTAssertEqual(FileAppearance.resizedThumbnail(76, larger: false), 60)
+        XCTAssertEqual(FileAppearance.resizedThumbnail(164, larger: true), 172)
+        XCTAssertEqual(FileAppearance.resizedThumbnail(52, larger: false), 44)
+    }
+
     func testBackspaceTrashesWithoutConfirmationOnlyWithCommandAndWritableSelection() {
         typealias Action = FilePointer.BackspaceAction
         XCTAssertEqual(Action(modifiers: .command, hasSelection: true, readOnly: false), .trashImmediately)

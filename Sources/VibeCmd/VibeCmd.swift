@@ -57,13 +57,25 @@ private struct FileUndoShortcut: NSViewRepresentable {
     }
 }
 
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    var openMainWindow: OpenWindowAction?
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let openMainWindow else { return true }
+        openMainWindow(id: "main")
+        return false
+    }
+}
+
 @main
 struct VibeCmd: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var deviceCatalog = DeviceCatalog()
 
     var body: some Scene {
         Window("VibeCmd", id: "main") {
-            Commander(deviceCatalog: deviceCatalog)
+            Commander(deviceCatalog: deviceCatalog, registerWindowOpener: { appDelegate.openMainWindow = $0 })
                 .frame(minWidth: 860, minHeight: 470)
         }
         .defaultSize(width: 1150, height: 700)
@@ -71,6 +83,7 @@ struct VibeCmd: App {
             CommandGroup(replacing: .newItem) {}
             FileUndoCommands()
             HelpCommands()
+            ThumbnailCommands()
             CommandGroup(after: .appSettings) {
                 Button("Доступ к файлам и папкам…") {
                     let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
@@ -128,6 +141,7 @@ enum Command: String, CaseIterable, Identifiable {
 @MainActor
 struct Commander: View {
     let deviceCatalog: DeviceCatalog
+    let registerWindowOpener: (OpenWindowAction) -> Void
     @State private var left = Pane("left", grid: false)
     @State private var right = Pane("right", grid: true)
     @State private var favorites = FavoriteFolders()
@@ -341,6 +355,7 @@ struct Commander: View {
             failureButtons
         } message: { Text(failure ?? "") }
         .onAppear {
+            registerWindowOpener(openWindow)
             left.restore()
             right.restore()
             focus = deviceSide == rightActive ? nil : rightActive
