@@ -23,6 +23,7 @@ public enum BatchRename {
         case original
         case text(String)
         case number(Numbering)
+        case date
     }
 
     public struct NameFormatting: Sendable {
@@ -52,37 +53,34 @@ public enum BatchRename {
         }
     }
 
-    public enum Rule: Sendable {
-        case compose([NamePart], formatting: NameFormatting = .init())
-        case replace(String, with: String)
-        case number(prefix: String)
-        case date
+    public struct Rule: Sendable {
+        private let parts: [NamePart]
+        private let search: String
+        private let replacement: String
+        private let formatting: NameFormatting
 
-        public func name(for entry: Entry, index: Int, count: Int, date: String?) -> String {
+        public init(_ parts: [NamePart], search: String = "", replacement: String = "",
+                    formatting: NameFormatting = .init()) {
+            self.parts = parts
+            self.search = search
+            self.replacement = replacement
+            self.formatting = formatting
+        }
+
+        public func name(for entry: Entry, index: Int, date: String? = nil) -> String {
             let base = entry.nameWithoutExtension
             let suffix = String(entry.name.dropFirst(base.count))
-            let name: String
-            switch self {
-            case let .compose(parts, formatting):
-                let composed = parts.map { part in
-                    switch part {
-                    case .original: base
-                    case let .text(text): text
-                    case let .number(numbering): numbering.value(at: index)
-                    }
-                }.joined()
-                name = formatting.apply(to: composed)
-                guard !name.isEmpty else { return "" }
-            case let .replace(search, replacement):
-                name = search.isEmpty ? base : base.replacingOccurrences(of: search, with: replacement)
-            case let .number(prefix):
-                let number = String(index + 1)
-                name = prefix + String(repeating: "0", count: max(2, String(count).count) - number.count)
-                    + number + " " + base
-            case .date:
-                guard let date else { return entry.name }
-                name = "\(date) \(base)"
-            }
+            let composed = parts.map { part in
+                switch part {
+                case .original: base
+                case let .text(text): text
+                case let .number(numbering): numbering.value(at: index)
+                case .date: date ?? ""
+                }
+            }.joined()
+            let replaced = search.isEmpty ? composed : composed.replacingOccurrences(of: search, with: replacement)
+            let name = formatting.apply(to: replaced)
+            guard !name.isEmpty else { return "" }
             return name + suffix
         }
     }

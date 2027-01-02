@@ -3,13 +3,9 @@ import UniformTypeIdentifiers
 import Files
 
 struct BatchRenameDialog: View {
-    private enum Mode: String, CaseIterable {
-        case compose = "Собрать имя", replace = "Замена текста", number = "Нумерация", date = "Дата"
-    }
-
     private struct Part: Identifiable {
         enum Kind: String, CaseIterable {
-            case original = "Исходное имя", text = "Текст", number = "Нумерация"
+            case original = "Исходное имя", text = "Текст", number = "Нумерация", date = "Дата"
         }
 
         let id = UUID()
@@ -23,6 +19,7 @@ struct BatchRenameDialog: View {
             switch kind {
             case .original: return .original
             case .text: return .text(text)
+            case .date: return .date
             case .number:
                 guard let start = UInt32(start), let step = UInt32(step), step > 0,
                       let digits = UInt8(digits), (1...12).contains(digits) else { return nil }
@@ -42,13 +39,11 @@ struct BatchRenameDialog: View {
     let entries: [Entry]
     let apply: ([BatchRename.Change]) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var mode = Mode.compose
     @State private var parts = [Part(kind: .original)]
     @State private var formatting = BatchRename.NameFormatting()
     @State private var dropTarget: UUID?
     @State private var search = ""
     @State private var replacement = ""
-    @State private var prefix = ""
     @State private var directory: BatchRename.Directory?
     @State private var dates: [URL: String] = [:]
     @State private var datesReady = false
@@ -56,43 +51,23 @@ struct BatchRenameDialog: View {
 
     var body: some View {
         let components = parts.compactMap(\.rulePart)
-        let invalidNumbering = mode == .compose && components.count != parts.count
-        let rule: BatchRename.Rule = switch mode {
-        case .compose: .compose(components, formatting: formatting)
-        case .replace: .replace(search, with: replacement)
-        case .number: .number(prefix: prefix)
-        case .date: .date
-        }
+        let invalidNumbering = components.count != parts.count
+        let requiresDate = parts.contains { $0.kind == .date }
+        let canPreview = !invalidNumbering && (!requiresDate || datesReady)
+        let rule = BatchRename.Rule(components, search: search, replacement: replacement, formatting: formatting)
         let changes = entries.enumerated().map { index, entry in
             BatchRename.Change(source: entry.id, name: rule.name(for: entry, index: index,
-                                                                 count: entries.count, date: dates[entry.id]))
+                                                                 date: dates[entry.id]))
         }
-        let problems = directory?.problems(changes) ?? [:]
+        let problems = canPreview ? directory?.problems(changes) ?? [:] : [:]
         let rows = Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($1.id, $0) })
         VStack(alignment: .leading, spacing: 12) {
             Text("Пакетное переименование").font(.title2.bold())
-            Picker("Правило", selection: $mode) {
-                ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
-            switch mode {
-            case .compose:
-                composeOptions
-            case .replace:
-                HStack {
-                    TextField("Найти", text: $search)
-                    TextField("Заменить на", text: $replacement)
-                }
-            case .number:
-                TextField("Префикс перед номером (необязательно)", text: $prefix)
-            case .date:
-                Text("Дата съёмки фото или дата изменения, если дата съёмки недоступна.")
-                    .foregroundStyle(.secondary)
-                if !datesReady { ProgressView().controlSize(.small) }
-            }
+            composeOptions
             Table(entries) {
                 TableColumn("Было", value: \.name)
                 TableColumn("Станет") { entry in
-                    if !invalidNumbering, let index = rows[entry.id] {
+                    if canPreview, let index = rows[entry.id] {
                         Text(changes[index].name).foregroundStyle(problems[index] == nil ? Color.primary : .red)
                             .help(problems[index] ?? changes[index].name)
                     }
@@ -107,19 +82,18 @@ struct BatchRenameDialog: View {
                 Spacer()
                 Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Переименовать") { apply(changes) }.keyboardShortcut(.defaultAction)
-                    .disabled(directory == nil || invalidNumbering || !problems.isEmpty ||
-                              (mode == .date && !datesReady) ||
+                    .disabled(directory == nil || !canPreview || !problems.isEmpty ||
                               !zip(entries, changes).contains { !$0.name.utf8.elementsEqual($1.name.utf8) })
             }
         }
-        .padding(24).frame(width: 650, height: mode == .compose ? 590 : 370)
+        .padding(24).frame(width: 650, height: 590)
         .task {
             guard let parent = entries.first?.id.deletingLastPathComponent() else { return }
             do { directory = try await Task.detached { try BatchRename.Directory(parent) }.value }
             catch { self.error = error.localizedDescription }
         }
-        .task(id: mode) {
-            guard mode == .date, !datesReady else { return }
+        .task(id: requiresDate) {
+            guard requiresDate, !datesReady else { return }
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.dateFormat = "yyyy-MM-dd"
@@ -172,6 +146,13 @@ struct BatchRenameDialog: View {
             .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
             Text("Части склеиваются сверху вниз. Добавьте пробел или «_» в текст, если нужен разделитель. Расширение сохраняется.")
                 .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text("Замена текста")
+                TextField("Найти", text: $search)
+                TextField("Заменить на", text: $replacement)
+                    .disabled(search.isEmpty)
+            }
+            .help("Замена выполняется в собранном имени перед форматированием. Пустая замена удаляет найденный текст.")
             HStack(spacing: 16) {
                 Toggle("Убрать лишние пробелы", isOn: $formatting.trimExtraSpaces)
                     .help("Убрать пробелы по краям и оставить по одному между словами")
@@ -203,6 +184,11 @@ struct BatchRenameDialog: View {
                 Spacer(minLength: 0)
             case .text:
                 TextField("Текст", text: part.text)
+            case .date:
+                Text("Дата съёмки или изменения · ГГГГ-ММ-ДД")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !datesReady { ProgressView().controlSize(.small) }
+                Spacer(minLength: 0)
             case .number:
                 LabeledContent("Старт") { TextField("Старт", text: part.start) }
                 LabeledContent("Шаг") { TextField("Шаг", text: part.step) }
